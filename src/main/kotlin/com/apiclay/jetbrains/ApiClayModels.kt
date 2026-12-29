@@ -12,6 +12,7 @@ object ApiClayConstants {
     const val MAX_EXTRACT_BATCH_URLS = 20
     const val MAX_HTML_SELECTOR_BYTES = 256
     const val MAX_HEADER_VALUE_BYTES = 8192
+    const val MAX_INLINE_BINARY_BYTES = 10 * 1024 * 1024
     const val CLIENT_APP_MAX_LOCAL_CALLS_PER_HOUR = 10_000
     const val CLIENT_APP_MAX_ROUTES = 200
     const val CLIENT_APP_MAX_ORIGINS = 50
@@ -57,8 +58,16 @@ class ApiClayException(
     val code: String,
     override val message: String,
     val status: Int = 0,
-    cause: Throwable? = null
+    cause: Throwable? = null,
+    val isNotFound: Boolean = false,
+    val isUpstreamError: Boolean = false
 ) : RuntimeException(message, cause)
+
+data class OwnProxyCredentials(
+    val hostname: String,
+    val username: String? = null,
+    val password: String? = null
+)
 
 data class McpPricing(
     @SerializedName("cost_per_request") val costPerRequest: Double = 0.0,
@@ -152,7 +161,11 @@ data class ControlHeaderOptions(
     val htmlFormat: String? = null,
     val htmlSelector: String? = null,
     val renderMode: String? = null,
+    val browserEngine: String? = null,
     val waitUntil: String? = null,
+    val evalJs: String? = null,
+    val interceptUrl: String? = null,
+    val extractSpecJson: String? = null,
     val proxyConfig: String? = null,
     val requestId: String? = null,
     val asyncMode: Boolean = false
@@ -174,7 +187,11 @@ data class ExtractUrlRequest(
     val htmlFormat: String? = "markdown",
     val htmlSelector: String? = null,
     val renderMode: String? = "auto",
+    val browserEngine: String? = null,
     val waitUntil: String? = null,
+    val evalJs: String? = null,
+    val interceptUrl: String? = null,
+    val extractSpecJson: String? = null,
     val requestId: String? = null
 )
 
@@ -183,10 +200,12 @@ data class BatchExtractRequest(
     val proxyConfigJson: String,
     val outputMode: String? = "markdown",
     val renderMode: String? = "auto",
+    val browserEngine: String? = null,
     val waitUntil: String? = null,
     val htmlSelector: String? = null,
     val evalJs: String? = null,
     val interceptUrl: String? = null,
+    val extractSpecJson: String? = null,
     val requestId: String? = null
 )
 
@@ -216,8 +235,36 @@ data class GatewayResponse(
     val contentType: String,
     val headers: Map<String, String>,
     val billing: BillingMetadata,
-    val body: String
-)
+    val body: String,
+    val isBinary: Boolean = false,
+    val byteLength: Int = body.toByteArray(Charsets.UTF_8).size,
+    val bodyBytes: ByteArray? = null
+) {
+    override fun equals(other: Any?): Boolean {
+        if (this === other) return true
+        if (other !is GatewayResponse) return false
+        return status == other.status &&
+            contentType == other.contentType &&
+            headers == other.headers &&
+            billing == other.billing &&
+            body == other.body &&
+            isBinary == other.isBinary &&
+            byteLength == other.byteLength &&
+            (bodyBytes?.contentEquals(other.bodyBytes) ?: (other.bodyBytes == null))
+    }
+
+    override fun hashCode(): Int {
+        var result = status
+        result = 31 * result + contentType.hashCode()
+        result = 31 * result + headers.hashCode()
+        result = 31 * result + billing.hashCode()
+        result = 31 * result + body.hashCode()
+        result = 31 * result + isBinary.hashCode()
+        result = 31 * result + byteLength
+        result = 31 * result + (bodyBytes?.contentHashCode() ?: 0)
+        return result
+    }
+}
 
 data class HttpRequestSpec(
     val method: String,
@@ -230,8 +277,26 @@ data class HttpRequestSpec(
 data class HttpResponseData(
     val status: Int,
     val headers: Map<String, String>,
-    val body: String
-)
+    val body: String,
+    val bodyBytes: ByteArray? = null
+) {
+    override fun equals(other: Any?): Boolean {
+        if (this === other) return true
+        if (other !is HttpResponseData) return false
+        return status == other.status &&
+            headers == other.headers &&
+            body == other.body &&
+            (bodyBytes?.contentEquals(other.bodyBytes) ?: (other.bodyBytes == null))
+    }
+
+    override fun hashCode(): Int {
+        var result = status
+        result = 31 * result + headers.hashCode()
+        result = 31 * result + body.hashCode()
+        result = 31 * result + (bodyBytes?.contentHashCode() ?: 0)
+        return result
+    }
+}
 
 fun interface HttpTransport {
     fun send(request: HttpRequestSpec): HttpResponseData
@@ -441,7 +506,9 @@ data class ApiListingCreateRequest(
 
 data class AccountStatusRequest(
     val tz: String? = null,
-    val includeAnalytics: Boolean? = null
+    val includeAnalytics: Boolean? = null,
+    val days: Int? = null,
+    val startDate: String? = null
 )
 
 data class CatalogRestSearchRequest(
@@ -453,8 +520,15 @@ data class CatalogRestSearchRequest(
 
 data class WebsetRowsRequest(
     val offset: Int? = null,
-    val limit: Int? = null,
-    val status: String? = null
+    val limit: Int? = null
+)
+
+data class WebsetExportDescriptor(
+    val url: String? = null,
+    val status: String? = null,
+    val format: String? = null,
+    @SerializedName("webset_id") val websetId: String? = null,
+    @SerializedName("retry_after") val retryAfter: Int? = null
 )
 
 data class AutomationRunsRequest(

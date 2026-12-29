@@ -1,9 +1,11 @@
 package com.apiclay.jetbrains
 
 import com.google.gson.Gson
+import com.google.gson.JsonArray
 import com.google.gson.JsonElement
 import com.google.gson.JsonObject
 import com.google.gson.JsonParser
+import java.io.ByteArrayOutputStream
 import java.net.URI
 import java.net.URLDecoder
 import java.net.URLEncoder
@@ -11,13 +13,17 @@ import java.net.http.HttpClient
 import java.net.http.HttpRequest
 import java.net.http.HttpResponse
 import java.nio.charset.StandardCharsets
+import java.security.SecureRandom
 import java.time.Duration
+import java.time.Instant
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicLong
 
-class JavaHttpTransport : HttpTransport {
+class JavaHttpTransport(
+    private val maxResponseBytes: Int = ApiClayConstants.MAX_INLINE_BINARY_BYTES
+) : HttpTransport {
     private val httpClient: HttpClient = HttpClient.newBuilder()
-        .followRedirects(HttpClient.Redirect.NORMAL)
+        .followRedirects(HttpClient.Redirect.NEVER)
         .connectTimeout(Duration.ofSeconds(15))
         .build()
 
@@ -30,24 +36,56 @@ class JavaHttpTransport : HttpTransport {
             builder.header(name, value)
         }
 
-        val publisher = if (request.body != null && request.method != "GET") {
+        val publisher = if (request.body != null && request.method != "GET" && request.method != "HEAD") {
             HttpRequest.BodyPublishers.ofString(request.body, StandardCharsets.UTF_8)
         } else {
             HttpRequest.BodyPublishers.noBody()
         }
         builder.method(request.method, publisher)
 
-        val response = httpClient.send(builder.build(), HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8))
+        val response = httpClient.send(builder.build(), HttpResponse.BodyHandlers.ofInputStream())
         val flatHeaders = linkedMapOf<String, String>()
         response.headers().map().forEach { (k, values) ->
             if (values.isNotEmpty()) {
                 flatHeaders[k] = values.joinToString(", ")
             }
         }
+        val contentType = flatHeaders.entries.firstOrNull { it.key.equals("Content-Type", ignoreCase = true) }?.value ?: ""
+        val declaredLen = flatHeaders.entries
+            .firstOrNull { it.key.equals("Content-Length", ignoreCase = true) }
+            ?.value?.trim()?.toLongOrNull()
+        val rawBytes = response.body().use { stream ->
+            if (declaredLen != null && declaredLen > maxResponseBytes) {
+                throw ApiClayException(
+                    "BINARY_TOO_LARGE",
+                    "Response ($declaredLen bytes) exceeds the $maxResponseBytes-byte inline limit.",
+                    response.statusCode()
+                )
+            }
+            val out = ByteArrayOutputStream()
+            val buf = ByteArray(16 * 1024)
+            var total = 0
+            while (true) {
+                val read = stream.read(buf)
+                if (read <= 0) break
+                total += read
+                if (total > maxResponseBytes) {
+                    throw ApiClayException(
+                        "BINARY_TOO_LARGE",
+                        "Response exceeds the $maxResponseBytes-byte inline limit.",
+                        response.statusCode()
+                    )
+                }
+                out.write(buf, 0, read)
+            }
+            out.toByteArray()
+        }
+        val isText = ApiClayClient.isTextContentType(contentType) || response.statusCode() !in 200..299
         return HttpResponseData(
             status = response.statusCode(),
             headers = flatHeaders,
-            body = response.body() ?: ""
+            body = if (isText) String(rawBytes, StandardCharsets.UTF_8) else "",
+            bodyBytes = rawBytes
         )
     }
 }
@@ -68,7 +106,222 @@ class ApiClayClient(
         private val SCHEME_PREFIX_REGEX = Regex("^[A-Za-z][A-Za-z0-9+.-]*:")
         private val CONTROL_CHAR_REGEX = Regex("[\\u0000-\\u001F\\u007F]")
         private val CLIENT_APP_ID_REGEX = Regex("^app_[A-Za-z0-9_-]+$")
-        private val FORBIDDEN_CALLER_HEADERS = setOf("authorization", "token", "host", "cookie")
+        private val FORBIDDEN_CALLER_HEADERS = setOf(
+            "authorization",
+            "token",
+            "host",
+            "cookie",
+            "x-proxy-config",
+            "proxy-authorization"
+        )
+        private val TEXT_CONTENT_TYPE_REGEX = Regex(
+            "^(text/.*|application/(.*\\+)?(json|xml|jsonl|ndjson|x-ndjson|yaml|x-yaml|javascript|x-www-form-urlencoded)|image/svg\\+xml)$",
+            RegexOption.IGNORE_CASE
+        )
+        private val OWN_PROXY_SCHEME_REGEX = Regex("^[A-Za-z][A-Za-z0-9+.-]*://")
+        private val NOT_FOUND_MCP_REGEX = Regex("^(NOT_OWNER:|SOURCE_UNAVAILABLE:\\s*API not found)", RegexOption.IGNORE_CASE)
+        private val USER_DATA_TIMESTAMP_SKIP_KEYS = setOf(
+            "target",
+            "trigger_route",
+            "input",
+            "inputs",
+            "result",
+            "output_json",
+            "last_sample",
+            "extract",
+            "browser_actions",
+            "variable_defaults"
+        )
+        private val MONITOR_READ_ONLY_KEYS = setOf(
+            "monitor_id",
+            "id",
+            "_id",
+            "state",
+            "created_at",
+            "updated_at",
+            "webhook_secret"
+        )
+        private val secureRandom = SecureRandom()
+
+        fun isTextContentType(contentType: String?): Boolean {
+            val clean = contentType?.substringBefore(';')?.trim().orEmpty()
+            if (clean.isEmpty()) return true
+            return TEXT_CONTENT_TYPE_REGEX.matches(clean)
+        }
+
+        fun isNotFoundError(err: Throwable?): Boolean {
+            if (err is ApiClayException) {
+                if (err.isNotFound) return true
+                if (NOT_FOUND_MCP_REGEX.containsMatchIn(err.message)) return true
+            }
+            return false
+        }
+
+        fun generateWebhookSecret(): String {
+            val bytes = ByteArray(32)
+            secureRandom.nextBytes(bytes)
+            return bytes.joinToString("") { "%02x".format(it) }
+        }
+
+        fun inferBinaryExtension(contentType: String?): String {
+            return when (contentType?.substringBefore(';')?.trim()?.lowercase()) {
+                "image/png" -> "png"
+                "image/jpeg" -> "jpg"
+                "image/gif" -> "gif"
+                "image/webp" -> "webp"
+                "application/pdf" -> "pdf"
+                else -> "bin"
+            }
+        }
+
+        fun normalizeStartDate(raw: String): String {
+            val trimmed = raw.trim()
+            if (trimmed.isEmpty()) return ""
+            val match = Regex("^(\\d{4}-\\d{2}-\\d{2})(?:$|[T ])").find(trimmed)
+            return match?.groupValues?.get(1) ?: trimmed
+        }
+
+        fun formatUnixTimestampsDeep(element: JsonElement): JsonElement {
+            return when {
+                element.isJsonArray -> JsonArray().apply {
+                    element.asJsonArray.forEach { add(formatUnixTimestampsDeep(it)) }
+                }
+                element.isJsonObject -> JsonObject().apply {
+                    for ((key, value) in element.asJsonObject.entrySet()) {
+                        if (key in USER_DATA_TIMESTAMP_SKIP_KEYS) {
+                            add(key, value.deepCopy())
+                        } else if (
+                            key.endsWith("_at") &&
+                            value.isJsonPrimitive &&
+                            value.asJsonPrimitive.isNumber
+                        ) {
+                            val num = value.asJsonPrimitive.asDouble
+                            if (num.isFinite() && num >= 1_000_000_000.0 && num <= 9_999_999_999.0) {
+                                addProperty(key, Instant.ofEpochSecond(num.toLong()).toString())
+                            } else {
+                                add(key, value.deepCopy())
+                            }
+                        } else {
+                            add(key, formatUnixTimestampsDeep(value))
+                        }
+                    }
+                }
+                else -> element.deepCopy()
+            }
+        }
+
+        fun parseStringListInput(raw: String): List<String> {
+            val trimmed = raw.trim()
+            if (trimmed.isEmpty()) return emptyList()
+            if (trimmed.startsWith("[")) {
+                try {
+                    val parsed = JsonParser.parseString(trimmed)
+                    if (parsed.isJsonArray) {
+                        return parsed.asJsonArray
+                            .mapNotNull { el -> if (el.isJsonPrimitive) el.asString.trim() else null }
+                            .filter { it.isNotEmpty() }
+                    }
+                } catch (_: Exception) {
+                    // Fall through to delimiter split
+                }
+            }
+            return trimmed.split(Regex("[\\r\\n,]+")).map { it.trim() }.filter { it.isNotEmpty() }
+        }
+
+        fun validateOwnProxyHostname(raw: String): String {
+            val trimmed = raw.trim()
+            if (trimmed.isEmpty()) {
+                throw ApiClayException("INVALID_PROXY_CONFIG", "Proxy hostname is required (expected host:port, without http://).")
+            }
+            if (CONTROL_CHAR_REGEX.containsMatchIn(trimmed) || trimmed.any { it.isWhitespace() }) {
+                throw ApiClayException("INVALID_PROXY_CONFIG", "Proxy hostname must not contain spaces or control characters.")
+            }
+            if (OWN_PROXY_SCHEME_REGEX.containsMatchIn(trimmed)) {
+                throw ApiClayException("INVALID_PROXY_CONFIG", "Proxy hostname must be host:port without http:// or https://.")
+            }
+            if (trimmed.contains('@') || trimmed.contains('/') || trimmed.contains('?') || trimmed.contains('#')) {
+                throw ApiClayException(
+                    "INVALID_PROXY_CONFIG",
+                    "Proxy hostname must be host:port only. Put username and password in their dedicated fields."
+                )
+            }
+            val lastColon = trimmed.lastIndexOf(':')
+            if (lastColon <= 0 || lastColon == trimmed.lastIndex) {
+                throw ApiClayException("INVALID_PROXY_CONFIG", "Proxy hostname must include a port (for example proxy.example.com:8080).")
+            }
+            val host = trimmed.substring(0, lastColon)
+            val portStr = trimmed.substring(lastColon + 1)
+            val port = portStr.toIntOrNull()
+                ?: throw ApiClayException("INVALID_PROXY_CONFIG", "Proxy port must be a number between 1 and 65535.")
+            if (port !in 1..65535 || host.isEmpty()) {
+                throw ApiClayException("INVALID_PROXY_CONFIG", "Proxy port must be between 1 and 65535.")
+            }
+            return "${host.lowercase()}:$port"
+        }
+
+        fun buildOwnProxyConfig(creds: OwnProxyCredentials): JsonObject {
+            val hostname = validateOwnProxyHostname(creds.hostname)
+            return JsonObject().apply {
+                addProperty("hostname", hostname)
+                creds.username?.trim()?.takeIf { it.isNotEmpty() }?.let {
+                    addProperty("username", validateHeaderValue("X-Proxy-Config", it))
+                }
+                creds.password?.takeIf { it.isNotEmpty() }?.let {
+                    addProperty("password", validateHeaderValue("X-Proxy-Config", it))
+                }
+            }
+        }
+
+        fun attachOwnProxyIfHostMatches(
+            rawProxy: String?,
+            savedOwnProxy: OwnProxyCredentials?,
+            useOwnProxy: Boolean
+        ): String? {
+            if (!useOwnProxy) return rawProxy
+            if (savedOwnProxy == null || savedOwnProxy.hostname.isBlank()) {
+                throw ApiClayException(
+                    "MISSING_OWN_PROXY",
+                    "No own proxy credentials saved. Configure them under Settings -> Tools -> ApiClay first."
+                )
+            }
+            if (rawProxy.isNullOrBlank()) {
+                return buildOwnProxyConfig(savedOwnProxy).toString()
+            }
+            val obj = normalizeProxyConfig(rawProxy)
+            if (obj.has("apiclay")) {
+                throw ApiClayException(
+                    "INVALID_PROXY_CONFIG",
+                    "Cannot combine an ApiClay managed proxy pool with own-proxy credentials."
+                )
+            }
+            val savedHost = validateOwnProxyHostname(savedOwnProxy.hostname)
+            val targetHost = obj.get("hostname")?.takeIf { it.isJsonPrimitive }?.asString
+                ?.let { validateOwnProxyHostname(it) } ?: ""
+            if (targetHost != savedHost) {
+                throw ApiClayException(
+                    "PROXY_HOST_MISMATCH",
+                    "Saved own-proxy credentials only apply to $savedHost and will not be sent to a different host."
+                )
+            }
+            val merged = obj.deepCopy()
+            merged.addProperty("hostname", savedHost)
+            if (!merged.has("username") && !savedOwnProxy.username.isNullOrBlank()) {
+                merged.addProperty("username", savedOwnProxy.username.trim())
+            }
+            if (!merged.has("password") && !savedOwnProxy.password.isNullOrEmpty()) {
+                merged.addProperty("password", savedOwnProxy.password)
+            }
+            return merged.toString()
+        }
+
+        internal fun assertNoBodyOnGetOrHead(method: String, body: String?) {
+            if ((method == "GET" || method == "HEAD") && !body.isNullOrBlank()) {
+                throw ApiClayException(
+                    "BODY_NOT_ALLOWED_FOR_GET",
+                    "Request body cannot be sent with $method. Choose another HTTP method, or clear the body."
+                )
+            }
+        }
 
         fun validateBaseUrl(raw: String?, allowInsecureLocalhost: Boolean = false): String {
             val trimmed = (raw ?: ApiClayConstants.DEFAULT_BASE_URL).trim()
@@ -344,8 +597,32 @@ class ApiClayClient(
             options.renderMode?.trim()?.takeIf { it.isNotEmpty() }?.let { raw ->
                 headers["X-ApiClay-Render"] = validateHeaderValue("X-ApiClay-Render", raw)
             }
+            options.browserEngine?.trim()?.takeIf { it.isNotEmpty() }?.let { raw ->
+                val engine = raw.lowercase()
+                if (engine != "auto") {
+                    throw ApiClayException("INVALID_BROWSER_ENGINE", "browserEngine must be \"auto\"")
+                }
+                headers["X-ApiClay-Browser"] = engine
+            }
             options.waitUntil?.trim()?.takeIf { it.isNotEmpty() }?.let { waitUntil ->
                 headers["X-ApiClay-Wait-Until"] = validateWaitUntil(waitUntil)
+            }
+            options.evalJs?.trim()?.takeIf { it.isNotEmpty() }?.let { evalJs ->
+                headers["X-ApiClay-Eval"] = validateHeaderValue("X-ApiClay-Eval", evalJs)
+            }
+            options.interceptUrl?.trim()?.takeIf { it.isNotEmpty() }?.let { interceptUrl ->
+                headers["X-ApiClay-Intercept-Url"] = validateHeaderValue("X-ApiClay-Intercept-Url", interceptUrl)
+            }
+            options.extractSpecJson?.trim()?.takeIf { it.isNotEmpty() }?.let { specRaw ->
+                val parsedSpec = try {
+                    JsonParser.parseString(specRaw)
+                } catch (ex: Exception) {
+                    throw ApiClayException("INVALID_EXTRACT_SPEC", "X-ApiClay-Extract must be valid JSON", cause = ex)
+                }
+                if (!parsedSpec.isJsonObject) {
+                    throw ApiClayException("INVALID_EXTRACT_SPEC", "X-ApiClay-Extract must be a JSON object")
+                }
+                headers["X-ApiClay-Extract"] = validateHeaderValue("X-ApiClay-Extract", parsedSpec.asJsonObject.toString())
             }
             options.proxyConfig?.trim()?.takeIf { it.isNotEmpty() }?.let { proxy ->
                 headers["X-Proxy-Config"] = normalizeProxyConfig(proxy).toString()
@@ -442,22 +719,45 @@ class ApiClayClient(
         val root = try {
             JsonParser.parseString(response.body).asJsonObject
         } catch (ex: Exception) {
-            val code = if (response.status == 401) "AUTH_FAILED" else "MCP_HTTP_ERROR"
-            throw ApiClayException(code, response.body.ifBlank { "MCP request failed with HTTP ${response.status}" }, response.status, ex)
+            val isAuth = response.status == 401
+            val code = if (isAuth) "AUTH_FAILED" else "MCP_HTTP_ERROR"
+            val msg = if (isAuth) {
+                "ApiClay rejected your API key (HTTP ${response.status}). Check your key in Settings -> Tools -> ApiClay."
+            } else {
+                response.body.ifBlank { "MCP request failed with HTTP ${response.status}" }
+            }
+            throw ApiClayException(code, msg, response.status, ex)
         }
 
         if (root.has("error") && root.get("error").isJsonObject) {
             val errObj = root.getAsJsonObject("error")
-            val code = errObj.get("code")?.asInt ?: -32603
-            val msg = errObj.get("message")?.asString ?: "MCP JSON-RPC error"
+            val code = errObj.get("code")?.takeIf { it.isJsonPrimitive && it.asJsonPrimitive.isNumber }?.asInt ?: -32603
+            val msg = errObj.get("message")?.takeIf { it.isJsonPrimitive }?.asString ?: "MCP JSON-RPC error"
             throw ApiClayException("MCP_RPC_ERROR", msg, code)
         }
 
         if (response.status !in 200..299) {
-            val msg = root.get("message")?.asString ?: "MCP HTTP error ${response.status}"
-            val code = root.get("error")?.takeIf { it.isJsonPrimitive }?.asString
-                ?: if (response.status == 401) "AUTH_FAILED" else "MCP_HTTP_ERROR"
-            throw ApiClayException(code, msg, response.status)
+            val rawError = root.get("error")?.takeIf { it.isJsonPrimitive }?.asString
+            val rawCode = root.get("code")?.takeIf { it.isJsonPrimitive }?.asString
+            val ownCode = if (rawCode != null && rawCode == rawError) rawCode else null
+            val rawMsg = root.get("message")?.takeIf { it.isJsonPrimitive }?.asString
+                ?: "MCP HTTP error ${response.status}"
+            if (ownCode == "AUTH_FAILED" || response.status == 401) {
+                throw ApiClayException(
+                    "AUTH_FAILED",
+                    "ApiClay rejected your API key (HTTP ${response.status}): $rawMsg",
+                    response.status
+                )
+            }
+            if (ownCode == "INSUFFICIENT_BALANCE" || response.status == 402) {
+                throw ApiClayException(
+                    "INSUFFICIENT_BALANCE",
+                    "Your ApiClay account does not have enough credits (HTTP 402): $rawMsg",
+                    response.status
+                )
+            }
+            val code = ownCode ?: rawCode ?: rawError ?: "MCP_HTTP_ERROR"
+            throw ApiClayException(code, rawMsg, response.status)
         }
         return root
     }
@@ -471,12 +771,14 @@ class ApiClayClient(
             for (el in result.getAsJsonArray("content")) {
                 if (el.isJsonObject) {
                     val block = el.asJsonObject
-                    if (block.get("type")?.asString == "text" && block.has("text")) {
-                        val rawText = block.get("text").asString
+                    val blockType = block.get("type")?.takeIf { it.isJsonPrimitive }?.asString
+                    val textEl = block.get("text")?.takeIf { it.isJsonPrimitive }
+                    if (blockType == "text" && textEl != null) {
+                        val rawText = textEl.asString
                         payload = try {
                             JsonParser.parseString(rawText)
                         } catch (_: Exception) {
-                            block.get("text")
+                            textEl
                         }
                         break
                     }
@@ -484,11 +786,21 @@ class ApiClayClient(
             }
         }
 
-        val isError = result.get("isError")?.asBoolean ?: false
+        val isError = result.get("isError")?.takeIf { it.isJsonPrimitive && it.asJsonPrimitive.isBoolean }?.asBoolean ?: false
         if (isError) {
-            val errObj = payload?.takeIf { it.isJsonObject }?.asJsonObject?.getAsJsonObject("error")
-            val errCode = errObj?.get("code")?.asString ?: "MCP_TOOL_ERROR"
-            val errMsg = errObj?.get("message")?.asString ?: payload?.toString() ?: "MCP tool call failed"
+            val payloadObj = payload?.takeIf { it.isJsonObject }?.asJsonObject
+            val errEl = payloadObj?.get("error")
+            val errObj = errEl?.takeIf { it.isJsonObject }?.asJsonObject
+            val errCode = errObj?.get("code")?.takeIf { it.isJsonPrimitive }?.asString?.takeIf { it.isNotBlank() }
+                ?: payloadObj?.get("code")?.takeIf { it.isJsonPrimitive }?.asString?.takeIf { it.isNotBlank() }
+                ?: errEl?.takeIf { it.isJsonPrimitive }?.asString?.trim()?.takeIf { it.isNotEmpty() && !it.any(Char::isWhitespace) }
+                ?: "MCP_TOOL_ERROR"
+            val errMsg = errObj?.get("message")?.takeIf { it.isJsonPrimitive }?.asString?.takeIf { it.isNotBlank() }
+                ?: payloadObj?.get("message")?.takeIf { it.isJsonPrimitive }?.asString?.takeIf { it.isNotBlank() }
+                ?: errEl?.takeIf { it.isJsonPrimitive }?.asString?.takeIf { it.isNotBlank() }
+                ?: payload?.takeIf { it.isJsonPrimitive }?.asString?.takeIf { it.isNotBlank() }
+                ?: payload?.toString()
+                ?: "MCP tool call failed"
             throw ApiClayException(errCode, errMsg)
         }
 
@@ -571,13 +883,18 @@ class ApiClayClient(
                 add("headers", gson.toJsonTree(mergedHeaders))
             }
             if (!bodyJson.isNullOrBlank()) {
+                assertNoBodyOnGetOrHead(safeMethod, bodyJson)
                 val parsedBody = try {
                     JsonParser.parseString(bodyJson)
                 } catch (ex: Exception) {
-                    throw ApiClayException("INVALID_BODY", "MCP request body must be valid JSON", cause = ex)
+                    throw ApiClayException(
+                        "INVALID_BODY",
+                        "Request body must be valid JSON. Check for unescaped quotes or line breaks inside string values.",
+                        cause = ex
+                    )
                 }
                 if (!parsedBody.isJsonObject) {
-                    throw ApiClayException("INVALID_BODY", "MCP request body must be a JSON object")
+                    throw ApiClayException("INVALID_BODY", "Request body must be a JSON object.")
                 }
                 add("body", parsedBody.asJsonObject)
             }
@@ -605,6 +922,23 @@ class ApiClayClient(
         }
         val payload = extractMcpToolPayload(sendMcpRpc(apiKey, "tools/call", params))
         return gson.fromJson(payload, ClientAppsListOutput::class.java)
+    }
+
+    fun listAllClientApps(apiKey: String?, maxPages: Int = 20): ClientAppsListOutput {
+        val allApps = mutableListOf<ClientAppOut>()
+        val seenCursors = mutableSetOf<String>()
+        var cursor: String? = null
+        var creditsLeft: Double? = null
+        for (page in 0 until maxPages) {
+            val res = listClientApps(apiKey, cursor = cursor)
+            if (res.creditsLeft != null) creditsLeft = res.creditsLeft
+            res.apps?.let { allApps.addAll(it) }
+            val next = res.nextCursor?.trim().orEmpty()
+            if (next.isEmpty() || next in seenCursors) break
+            seenCursors.add(next)
+            cursor = next
+        }
+        return ClientAppsListOutput(apps = allApps, creditsLeft = creditsLeft)
     }
 
     fun createClientApp(apiKey: String?, request: ClientAppCreateRequest): ClientAppCreateOutput {
@@ -707,13 +1041,18 @@ class ApiClayClient(
                 add("query", gson.toJsonTree(request.query))
             }
             if (!request.bodyJson.isNullOrBlank()) {
+                assertNoBodyOnGetOrHead(safeMethod, request.bodyJson)
                 val parsedBody = try {
                     JsonParser.parseString(request.bodyJson)
                 } catch (ex: Exception) {
-                    throw ApiClayException("INVALID_BODY", "MCP request body must be valid JSON", cause = ex)
+                    throw ApiClayException(
+                        "INVALID_BODY",
+                        "Request body must be valid JSON. Check for unescaped quotes or line breaks inside string values.",
+                        cause = ex
+                    )
                 }
                 if (!parsedBody.isJsonObject) {
-                    throw ApiClayException("INVALID_BODY", "MCP request body must be a JSON object")
+                    throw ApiClayException("INVALID_BODY", "Request body must be a JSON object.")
                 }
                 add("body", parsedBody.asJsonObject)
             }
@@ -725,9 +1064,18 @@ class ApiClayClient(
         return extractMcpToolPayload(sendMcpRpc(apiKey, "tools/call", params))
     }
 
+    private fun setHeaderCaseInsensitive(headers: MutableMap<String, String>, name: String, value: String) {
+        val existingKey = headers.keys.firstOrNull { it.equals(name, ignoreCase = true) }
+        if (existingKey != null && existingKey != name) {
+            headers.remove(existingKey)
+        }
+        headers[name] = value
+    }
+
     fun callRoute(request: CallRouteRequest, apiKey: String?): GatewayResponse {
         val safeKey = requireApiKey(apiKey)
         val safeMethod = validateMethod(request.method)
+        assertNoBodyOnGetOrHead(safeMethod, request.bodyJson)
         val url = buildGatewayUrl(request.vendor, request.path, request.query)
 
         val headers = linkedMapOf<String, String>()
@@ -735,11 +1083,13 @@ class ApiClayClient(
         headers.putAll(buildControlHeaders(request.controls, extractOnly = false))
         for ((k, v) in request.headers) {
             if (k.lowercase() in FORBIDDEN_CALLER_HEADERS) continue
-            headers[k] = validateHeaderValue(k, v)
+            setHeaderCaseInsensitive(headers, k, validateHeaderValue(k, v))
         }
 
-        val body = if (safeMethod != "GET" && request.bodyJson != null) {
-            headers.putIfAbsent("Content-Type", "application/json")
+        val body = if (safeMethod != "GET" && safeMethod != "HEAD" && !request.bodyJson.isNullOrBlank()) {
+            if (headers.keys.none { it.equals("Content-Type", ignoreCase = true) }) {
+                headers["Content-Type"] = "application/json"
+            }
             request.bodyJson
         } else {
             null
@@ -754,7 +1104,7 @@ class ApiClayClient(
                 timeoutMs = timeoutMs
             )
         )
-        return toGatewayResponse(res)
+        return toGatewayResponse(res, URI(url).rawPath ?: "", safeMethod)
     }
 
     fun extractUrl(request: ExtractUrlRequest, apiKey: String?): GatewayResponse {
@@ -768,7 +1118,11 @@ class ApiClayClient(
                     htmlFormat = request.htmlFormat,
                     htmlSelector = request.htmlSelector,
                     renderMode = request.renderMode,
+                    browserEngine = request.browserEngine,
                     waitUntil = request.waitUntil,
+                    evalJs = request.evalJs,
+                    interceptUrl = request.interceptUrl,
+                    extractSpecJson = request.extractSpecJson,
                     proxyConfig = request.proxyConfig,
                     requestId = request.requestId
                 )
@@ -782,7 +1136,7 @@ class ApiClayClient(
                 timeoutMs = timeoutMs
             )
         )
-        return toGatewayResponse(res)
+        return toGatewayResponse(res, ApiClayConstants.EXTRACT_ROUTE_PATH, "GET")
     }
 
     fun extractBatch(request: BatchExtractRequest, apiKey: String?): List<BatchExtractLine> {
@@ -798,12 +1152,20 @@ class ApiClayClient(
             add("proxy", proxyObj)
             request.outputMode?.trim()?.takeIf { it.isNotEmpty() }?.let { addProperty("output_mode", it) }
             request.renderMode?.trim()?.takeIf { it.isNotEmpty() }?.let { addProperty("render_mode", it) }
+            request.browserEngine?.trim()?.takeIf { it.isNotEmpty() }?.let { raw ->
+                val engine = raw.lowercase()
+                if (engine != "auto") {
+                    throw ApiClayException("INVALID_BROWSER_ENGINE", "browserEngine must be \"auto\"")
+                }
+                addProperty("browser_engine", engine)
+            }
             request.waitUntil?.trim()?.takeIf { it.isNotEmpty() }?.let { addProperty("wait_until", validateWaitUntil(it)) }
             request.htmlSelector?.trim()?.takeIf { it.isNotEmpty() }?.let { sel ->
                 addProperty("html_selector", validateHeaderValue("X-ApiClay-Html-Selector", sel))
             }
             request.evalJs?.takeIf { it.isNotBlank() }?.let { addProperty("eval_js", it) }
             request.interceptUrl?.takeIf { it.isNotBlank() }?.let { addProperty("intercept_url", it) }
+            request.extractSpecJson?.takeIf { it.isNotBlank() }?.let { add("extract", parseJsonObject(it, "extract")) }
         }
 
         val headers = linkedMapOf(
@@ -825,7 +1187,7 @@ class ApiClayClient(
         )
 
         if (res.status !in 200..299) {
-            throw ApiClayException("HTTP_${res.status}", res.body.ifBlank { "Batch extract failed (${res.status})" }, res.status)
+            toGatewayResponse(res, ApiClayConstants.EXTRACT_ROUTE_PATH)
         }
 
         return res.body.lineSequence()
@@ -1010,18 +1372,76 @@ class ApiClayClient(
                 timeoutMs = timeoutMs
             )
         )
-        return toGatewayResponse(res)
+        return toGatewayResponse(res, bridgePath, method)
+    }
+
+    fun getAsyncRun(apiKey: String?, runId: String): GatewayResponse =
+        sendRestBridge(apiKey, "GET", "/v1/api/apiclay/runs/${validateBridgeId(runId, "run_id")}")
+
+    fun cancelAsyncRun(apiKey: String?, runId: String, onlyApproving: Boolean = false): GatewayResponse =
+        sendRestBridge(
+            apiKey,
+            "DELETE",
+            "/v1/api/apiclay/runs/${validateBridgeId(runId, "run_id")}",
+            query = if (onlyApproving) mapOf("only_approving" to "true") else emptyMap()
+        )
+
+    fun approveAsyncRun(apiKey: String?, runId: String, bodyJson: String? = null): GatewayResponse {
+        val safeRunId = validateBridgeId(runId, "run_id")
+        val normalizedBody = bodyJson?.trim()?.takeIf { it.isNotEmpty() }?.let { gson.toJson(parseJsonObject(it, "approve body")) }
+        return sendRestBridge(apiKey, "POST", "/v1/api/apiclay/runs/$safeRunId/approve", body = normalizedBody)
     }
 
     fun getAccountStatus(apiKey: String?, request: AccountStatusRequest = AccountStatusRequest()): GatewayResponse {
         val query = linkedMapOf<String, String>()
         request.tz?.trim()?.takeIf { it.isNotEmpty() }?.let { query["tz"] = it }
         request.includeAnalytics?.let { query["include_analytics"] = if (it) "true" else "false" }
+        request.days?.let { query["days"] = it.toString() }
+        request.startDate?.trim()?.takeIf { it.isNotEmpty() }?.let {
+            val normalized = normalizeStartDate(it)
+            if (normalized.isNotEmpty()) query["start_date"] = normalized
+        }
         return sendRestBridge(apiKey, "GET", "/v1/account/status", query = query)
     }
 
-    fun getPricingCatalog(apiKey: String?): GatewayResponse =
-        sendRestBridge(apiKey, "GET", "/v1/pricing/catalog")
+    fun getPricingCatalog(apiKey: String?, country: String? = null): GatewayResponse {
+        val res = sendRestBridge(apiKey, "GET", "/v1/pricing/catalog")
+        val targetCountry = country?.trim()?.uppercase()?.takeIf { it.isNotEmpty() } ?: return res
+        return try {
+            val root = JsonParser.parseString(res.body).asJsonObject
+            if (root.has("options") && root.get("options").isJsonArray) {
+                val filtered = JsonArray()
+                for (el in root.getAsJsonArray("options")) {
+                    if (!el.isJsonObject) {
+                        filtered.add(el)
+                        continue
+                    }
+                    val item = el.asJsonObject
+                    val single = item.get("country")
+                        ?.takeIf { it.isJsonPrimitive }
+                        ?.asString
+                        ?.trim()
+                        ?.uppercase()
+                        ?.takeIf { it.isNotEmpty() }
+                    val multi = item.get("countries")?.takeIf { it.isJsonArray }?.asJsonArray
+                        ?.mapNotNull { c -> if (c.isJsonPrimitive) c.asString.trim().uppercase() else null }
+                    val matches = when {
+                        single != null -> single == targetCountry
+                        !multi.isNullOrEmpty() -> targetCountry in multi
+                        else -> true
+                    }
+                    if (matches) filtered.add(item)
+                }
+                root.add("options", filtered)
+                root.addProperty("filtered_country", targetCountry)
+                res.copy(body = gson.toJson(root))
+            } else {
+                res
+            }
+        } catch (_: Exception) {
+            res
+        }
+    }
 
     fun searchCatalogRest(apiKey: String?, request: CatalogRestSearchRequest = CatalogRestSearchRequest()): GatewayResponse {
         val query = linkedMapOf<String, String>()
@@ -1074,6 +1494,42 @@ class ApiClayClient(
         return sendRestBridge(apiKey, "PUT", "/v1/monitors/$safeId", body = gson.toJson(body))
     }
 
+    fun restSetMonitorActive(apiKey: String?, monitorId: String, active: Boolean): GatewayResponse {
+        val safeId = validateBridgeId(monitorId, "monitor_id")
+        val existing = restGetMonitor(apiKey, safeId)
+        val parsed = parseJsonObject(existing.body, "Existing monitor")
+        val source = if (parsed.has("monitor") && parsed.get("monitor").isJsonObject) {
+            parsed.getAsJsonObject("monitor")
+        } else {
+            parsed
+        }
+        val payload = JsonObject()
+        for ((k, v) in source.entrySet()) {
+            if (k in MONITOR_READ_ONLY_KEYS || v.isJsonNull) continue
+            if (k == "webhook" && v.isJsonObject) {
+                val hook = v.asJsonObject.deepCopy()
+                hook.remove("secret_set")
+                val secretEl = hook.get("secret")
+                if (secretEl == null || secretEl.isJsonNull || (secretEl.isJsonPrimitive && secretEl.asString.isEmpty())) {
+                    hook.remove("secret")
+                }
+                payload.add("webhook", hook)
+            } else {
+                payload.add(k, v.deepCopy())
+            }
+        }
+        payload.addProperty("active", active)
+        return sendRestBridge(apiKey, "PUT", "/v1/monitors/$safeId", body = gson.toJson(payload))
+    }
+
+    fun restGetMonitorIfFound(apiKey: String?, monitorId: String): GatewayResponse? {
+        return try {
+            restGetMonitor(apiKey, monitorId)
+        } catch (ex: ApiClayException) {
+            if (isNotFoundError(ex)) null else throw ex
+        }
+    }
+
     fun restDeleteMonitor(apiKey: String?, monitorId: String): GatewayResponse =
         sendRestBridge(apiKey, "DELETE", "/v1/monitors/${validateBridgeId(monitorId, "monitor_id")}")
 
@@ -1102,21 +1558,62 @@ class ApiClayClient(
         val query = linkedMapOf<String, String>()
         request.offset?.let { query["offset"] = it.toString() }
         request.limit?.let { query["limit"] = it.toString() }
-        request.status?.trim()?.takeIf { it.isNotEmpty() }?.let { query["status"] = it }
         return sendRestBridge(apiKey, "GET", "/v1/websets/$safeId/rows", query = query)
     }
 
     fun restExportWebset(apiKey: String?, websetId: String, format: String): GatewayResponse {
         val safeId = validateBridgeId(websetId, "webset_id")
         val safeFormat = validateSafeUrlSegment(format, "INVALID_EXPORT", "export format")
-        return sendRestBridge(apiKey, "GET", "/v1/websets/$safeId/export.${encodePathSegment(safeFormat)}")
+        val res = sendRestBridge(apiKey, "GET", "/v1/websets/$safeId/export.${encodePathSegment(safeFormat)}")
+        val retryAfter = res.headers.entries
+            .firstOrNull { it.key.equals("Retry-After", ignoreCase = true) }
+            ?.value?.trim()?.toIntOrNull()
+        if (retryAfter != null && retryAfter > 0) {
+            return try {
+                val parsed = JsonParser.parseString(res.body)
+                if (parsed.isJsonObject) {
+                    val obj = parsed.asJsonObject
+                    if (!obj.has("retry_after")) {
+                        obj.addProperty("retry_after", retryAfter)
+                        return res.copy(body = gson.toJson(obj))
+                    }
+                }
+                res
+            } catch (_: Exception) {
+                res
+            }
+        }
+        return res
+    }
+
+    fun parseWebsetExportDescriptor(response: GatewayResponse): WebsetExportDescriptor {
+        val desc = gson.fromJson(response.body, WebsetExportDescriptor::class.java) ?: WebsetExportDescriptor()
+        if (desc.retryAfter != null) return desc
+        val retryHeader = response.headers.entries
+            .firstOrNull { it.key.equals("Retry-After", ignoreCase = true) }
+            ?.value?.trim()?.toIntOrNull()
+        return if (retryHeader != null && retryHeader > 0) desc.copy(retryAfter = retryHeader) else desc
     }
 
     fun restPauseWebset(apiKey: String?, websetId: String): GatewayResponse =
         sendRestBridge(apiKey, "POST", "/v1/websets/${validateBridgeId(websetId, "webset_id")}/pause")
 
-    fun restResumeWebset(apiKey: String?, websetId: String): GatewayResponse =
-        sendRestBridge(apiKey, "POST", "/v1/websets/${validateBridgeId(websetId, "webset_id")}/resume")
+    fun restResumeWebset(
+        apiKey: String?,
+        websetId: String,
+        maxCostCredits: Double? = null
+    ): GatewayResponse {
+        val safeId = validateBridgeId(websetId, "webset_id")
+        val body = if (maxCostCredits != null) {
+            if (!maxCostCredits.isFinite()) {
+                throw ApiClayException("INVALID_NUMBER", "max_cost_credits must be a finite number")
+            }
+            gson.toJson(JsonObject().apply { addProperty("max_cost_credits", maxCostCredits) })
+        } else {
+            null
+        }
+        return sendRestBridge(apiKey, "POST", "/v1/websets/$safeId/resume", body = body)
+    }
 
     fun restCancelWebset(apiKey: String?, websetId: String): GatewayResponse =
         sendRestBridge(apiKey, "POST", "/v1/websets/${validateBridgeId(websetId, "webset_id")}/cancel")
@@ -1134,8 +1631,22 @@ class ApiClayClient(
         return sendRestBridge(apiKey, "POST", "/v1/import", body = gson.toJson(body))
     }
 
-    fun restCreateApi(apiKey: String?, request: ApiListingCreateRequest): GatewayResponse =
-        sendRestBridge(apiKey, "POST", "/v1/apis", body = gson.toJson(buildApiCreateJson(request)))
+    fun restCreateApi(apiKey: String?, request: ApiListingCreateRequest): GatewayResponse {
+        val res = sendRestBridge(apiKey, "POST", "/v1/apis", body = gson.toJson(buildApiCreateJson(request)))
+        return try {
+            val parsed = JsonParser.parseString(res.body)
+            if (parsed.isJsonObject) {
+                val obj = parsed.asJsonObject
+                if (!obj.has("status")) obj.addProperty("status", request.status.trim())
+                if (!obj.has("is_active")) obj.addProperty("is_active", request.isActive)
+                res.copy(body = gson.toJson(obj))
+            } else {
+                res
+            }
+        } catch (_: Exception) {
+            res
+        }
+    }
 
     fun restListAutomations(apiKey: String?): GatewayResponse =
         sendRestBridge(apiKey, "GET", "/v1/automations")
@@ -1158,10 +1669,14 @@ class ApiClayClient(
         val parsed = try {
             JsonParser.parseString(raw)
         } catch (ex: Exception) {
-            throw ApiClayException("INVALID_JSON", "$label must be valid JSON", cause = ex)
+            throw ApiClayException(
+                "INVALID_JSON",
+                "$label must be valid JSON. Check for unescaped quotes or line breaks inside string values.",
+                cause = ex
+            )
         }
         if (!parsed.isJsonObject) {
-            throw ApiClayException("INVALID_JSON", "$label must be a JSON object")
+            throw ApiClayException("INVALID_JSON", "$label must be a JSON object (for example {\"key\": \"value\"}).")
         }
         return parsed.asJsonObject
     }
@@ -1170,10 +1685,14 @@ class ApiClayClient(
         val parsed = try {
             JsonParser.parseString(raw)
         } catch (ex: Exception) {
-            throw ApiClayException("INVALID_JSON", "$label must be valid JSON", cause = ex)
+            throw ApiClayException(
+                "INVALID_JSON",
+                "$label must be valid JSON. Check for unescaped quotes or line breaks inside string values.",
+                cause = ex
+            )
         }
         if (!parsed.isJsonArray) {
-            throw ApiClayException("INVALID_JSON", "$label must be a JSON array")
+            throw ApiClayException("INVALID_JSON", "$label must be a JSON array.")
         }
         return parsed.asJsonArray
     }
@@ -1279,28 +1798,87 @@ class ApiClayClient(
         }
     }
 
-    private fun toGatewayResponse(res: HttpResponseData): GatewayResponse {
+    private fun toGatewayResponse(
+        res: HttpResponseData,
+        requestPath: String = "",
+        method: String = "GET"
+    ): GatewayResponse {
         val contentType = res.headers.entries.firstOrNull { it.key.equals("Content-Type", ignoreCase = true) }?.value ?: ""
         val billing = extractBillingMetadata(res.headers)
+        if (res.status in 200..299 && method != "HEAD" && res.status != 204 && res.status != 205 && !isTextContentType(contentType)) {
+            val rawBytes = res.bodyBytes ?: res.body.toByteArray(StandardCharsets.UTF_8)
+            if (rawBytes.size > ApiClayConstants.MAX_INLINE_BINARY_BYTES) {
+                throw ApiClayException(
+                    "BINARY_TOO_LARGE",
+                    "Binary response (${rawBytes.size} bytes) exceeds the ${ApiClayConstants.MAX_INLINE_BINARY_BYTES}-byte inline limit.",
+                    res.status
+                )
+            }
+            return GatewayResponse(
+                status = res.status,
+                contentType = contentType,
+                headers = res.headers,
+                billing = billing,
+                body = "",
+                isBinary = true,
+                byteLength = rawBytes.size,
+                bodyBytes = rawBytes
+            )
+        }
+
         if (res.status !in 200..299) {
-            var code = "HTTP_${res.status}"
-            var msg = res.body.ifBlank { "ApiClay gateway returned HTTP ${res.status}" }
+            val rawText = res.body.ifEmpty {
+                res.bodyBytes?.let { String(it, StandardCharsets.UTF_8) }.orEmpty()
+            }
+            var rawCode: String? = null
+            var rawError: String? = null
+            var msg = rawText.ifBlank { "Request failed with HTTP ${res.status}" }
             try {
-                val obj = JsonParser.parseString(res.body).asJsonObject
-                obj.get("code")?.takeIf { it.isJsonPrimitive }?.asString?.let { code = it }
-                obj.get("error")?.takeIf { it.isJsonPrimitive }?.asString?.let { if (code.startsWith("HTTP_")) code = it }
+                val obj = JsonParser.parseString(rawText).asJsonObject
+                rawCode = obj.get("code")?.takeIf { it.isJsonPrimitive }?.asString
+                rawError = obj.get("error")?.takeIf { it.isJsonPrimitive }?.asString
                 obj.get("message")?.takeIf { it.isJsonPrimitive }?.asString?.let { msg = it }
             } catch (_: Exception) {
                 // Keep raw status/body fallback
             }
-            throw ApiClayException(code, msg, res.status)
+            val ownCode = if (rawCode != null && rawCode == rawError) rawCode else null
+            val isCalledApi = requestPath.startsWith("/v1/api/") && !requestPath.startsWith("/v1/api/apiclay/")
+
+            if (ownCode == "AUTH_FAILED" || (!isCalledApi && res.status == 401)) {
+                throw ApiClayException(
+                    "AUTH_FAILED",
+                    "ApiClay rejected your API key (HTTP ${res.status}): $msg",
+                    res.status
+                )
+            }
+            if (ownCode == "INSUFFICIENT_BALANCE" || (!isCalledApi && res.status == 402)) {
+                throw ApiClayException(
+                    "INSUFFICIENT_BALANCE",
+                    "Your ApiClay account does not have enough credits (HTTP 402): $msg",
+                    res.status
+                )
+            }
+            if (isCalledApi && ownCode == null && (res.status == 401 || res.status == 402)) {
+                throw ApiClayException(
+                    "UPSTREAM_HTTP_${res.status}",
+                    "The API you called answered with HTTP ${res.status} (not from your ApiClay account): $msg",
+                    res.status,
+                    isUpstreamError = true
+                )
+            }
+            val isResourceNotFound = res.status == 404 && rawCode == null
+            val code = ownCode ?: rawCode ?: rawError ?: "HTTP_${res.status}"
+            throw ApiClayException(code, msg, res.status, isNotFound = isResourceNotFound)
         }
         return GatewayResponse(
             status = res.status,
             contentType = contentType,
             headers = res.headers,
             billing = billing,
-            body = res.body
+            body = res.body,
+            isBinary = false,
+            byteLength = res.bodyBytes?.size ?: res.body.toByteArray(StandardCharsets.UTF_8).size,
+            bodyBytes = res.bodyBytes
         )
     }
 }

@@ -90,6 +90,15 @@ class SnippetGeneratorTest {
         )
         assertTrue(kotlin.contains("""System.getenv("APICLAY_API_KEY")"""))
         assertTrue(kotlin.contains("https://api.apiclay.com/v1/api/finance/quotes"))
+
+        val kotlinEscaped = SnippetGenerator.generateKotlinSnippet(
+            vendor = "finance",
+            routePath = "/quotes/\$price",
+            method = "GET",
+            query = mapOf("tag" to "a")
+        )
+        assertTrue(kotlinEscaped.contains("\\\$price"))
+        assertFalse(kotlinEscaped.contains("URI.create(\"https://api.apiclay.com/v1/api/finance/quotes/\$price"))
     }
 
     @Test

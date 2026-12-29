@@ -15,9 +15,15 @@ import com.apiclay.jetbrains.ClientAppsListOutput
 import com.apiclay.jetbrains.McpDescribeOutput
 import com.apiclay.jetbrains.McpRouteOut
 import com.apiclay.jetbrains.McpSearchItem
+import com.apiclay.jetbrains.MonitorCreateRequest
+import com.apiclay.jetbrains.MonitorSchedule
+import com.apiclay.jetbrains.MonitorTarget
+import com.apiclay.jetbrains.MonitorWebhook
 import com.apiclay.jetbrains.SnippetGenerator
 import com.apiclay.jetbrains.actions.CreateClientAppAction
 import com.google.gson.GsonBuilder
+import com.google.gson.JsonObject
+import com.google.gson.JsonParser
 import com.intellij.openapi.application.ApplicationManager
 import com.intellij.openapi.command.WriteCommandAction
 import com.intellij.openapi.fileEditor.FileEditorManager
@@ -39,9 +45,12 @@ import java.awt.BorderLayout
 import java.awt.Component
 import java.awt.FlowLayout
 import java.awt.datatransfer.StringSelection
+import java.io.File
+import java.nio.file.Files
 import javax.swing.DefaultListCellRenderer
 import javax.swing.DefaultListModel
 import javax.swing.JButton
+import javax.swing.JFileChooser
 import javax.swing.JList
 import javax.swing.JPanel
 import javax.swing.ListSelectionModel
@@ -66,11 +75,11 @@ class ApiClayToolWindowFactory : ToolWindowFactory, DumbAware {
 
 private class ApiClayExplorerPanel(private val project: Project) : JPanel(BorderLayout(8, 8)) {
     private val searchField = JBTextField().apply {
-        emptyText.text = "Search ApiClay marketplace (e.g. weather, finance, jobs)..."
+        emptyText.text = "Search marketplace APIs (e.g. weather, finance, jobs)..."
     }
     private val searchButton = JButton("Search")
     private val settingsButton = JButton("Settings")
-    private val statusLabel = JBLabel("Enter a query and click Search (free discovery via /v1/mcp).")
+    private val statusLabel = JBLabel("Enter a query and click Search (free discovery).")
 
     private val vendorListModel = DefaultListModel<McpSearchItem>()
     private val vendorList = JBList(vendorListModel).apply {
@@ -255,16 +264,19 @@ private class ApiClayExplorerPanel(private val project: Project) : JPanel(Border
     }
 
     private fun runSearch() {
-        val apiKey = ApiClayCredentialStore.getInstance().getApiKey()
-        if (apiKey == null) {
-            statusLabel.text = "No API key saved. Click Settings to add your key in PasswordSafe."
-            return
-        }
         val query = searchField.text.trim()
         searchButton.isEnabled = false
         statusLabel.text = "Searching ApiClay catalog..."
 
         ApplicationManager.getApplication().executeOnPooledThread {
+            val apiKey = ApiClayCredentialStore.getInstance().getApiKey()
+            if (apiKey == null) {
+                SwingUtilities.invokeLater {
+                    searchButton.isEnabled = true
+                    statusLabel.text = "No API key saved. Click Settings to add your key in PasswordSafe."
+                }
+                return@executeOnPooledThread
+            }
             try {
                 val client = ApiClaySettingsState.getInstance().createClient()
                 val res = client.searchApis(apiKey = apiKey, query = query.ifEmpty { null }, limit = 30)
@@ -287,9 +299,15 @@ private class ApiClayExplorerPanel(private val project: Project) : JPanel(Border
     }
 
     private fun loadVendorDetails(vendor: String) {
-        val apiKey = ApiClayCredentialStore.getInstance().getApiKey() ?: return
         statusLabel.text = "Describing $vendor..."
         ApplicationManager.getApplication().executeOnPooledThread {
+            val apiKey = ApiClayCredentialStore.getInstance().getApiKey()
+            if (apiKey == null) {
+                SwingUtilities.invokeLater {
+                    statusLabel.text = "No API key saved. Click Settings to add your key in PasswordSafe."
+                }
+                return@executeOnPooledThread
+            }
             try {
                 val client = ApiClaySettingsState.getInstance().createClient()
                 val desc = client.describeApi(apiKey, vendor)
@@ -320,17 +338,92 @@ private class ApiClayExplorerPanel(private val project: Project) : JPanel(Border
     }
 
     private fun executeSelectedRoute(desc: McpDescribeOutput, route: McpRouteOut) {
-        val apiKey = ApiClayCredentialStore.getInstance().getApiKey()
-        if (apiKey == null) {
-            Messages.showErrorDialog(project, "Configure your ApiClay API key in Settings -> Tools -> ApiClay first.", "ApiClay")
-            return
+        ApplicationManager.getApplication().executeOnPooledThread {
+            val apiKey = ApiClayCredentialStore.getInstance().getApiKey()
+            SwingUtilities.invokeLater {
+                if (apiKey == null) {
+                    Messages.showErrorDialog(project, "Configure your ApiClay API key in Settings -> Tools -> ApiClay first.", "ApiClay")
+                    return@invokeLater
+                }
+                promptAndExecuteRoute(desc, route, apiKey)
+            }
         }
+    }
+
+    private fun promptAndExecuteRoute(desc: McpDescribeOutput, route: McpRouteOut, apiKey: String) {
         val method = route.method.uppercase().takeIf { it in com.apiclay.jetbrains.ApiClayConstants.HTTP_METHODS } ?: "GET"
+        val isGetOrHead = method == "GET" || method == "HEAD"
+
+        val defaultParamJson = if (isGetOrHead) {
+            val exampleQuery = route.example.query
+            if (!exampleQuery.isNullOrEmpty()) {
+                GsonBuilder().create().toJson(exampleQuery)
+            } else {
+                ""
+            }
+        } else {
+            val sampleFields = route.body?.fields.orEmpty()
+            if (sampleFields.isNotEmpty()) {
+                val obj = JsonObject()
+                sampleFields.forEach { f -> obj.addProperty(f.name, "") }
+                obj.toString()
+            } else {
+                ""
+            }
+        }
+
+        val paramsPrompt = if (isGetOrHead) {
+            "Optional query parameters as a JSON object (leave blank for none):"
+        } else {
+            "Optional request body as JSON (leave blank for none):"
+        }
+        val paramsRaw = Messages.showInputDialog(
+            project,
+            paramsPrompt,
+            "Call $method ${desc.vendor}/${route.path.trimStart('/')}",
+            Messages.getQuestionIcon(),
+            defaultParamJson,
+            null
+        ) ?: return
+
+        val queryMap = linkedMapOf<String, String>()
+        var bodyJson: String? = null
+        if (paramsRaw.isNotBlank()) {
+            try {
+                val parsed = JsonParser.parseString(paramsRaw)
+                if (isGetOrHead) {
+                    if (!parsed.isJsonObject) {
+                        Messages.showErrorDialog(
+                            project,
+                            "Query parameters must be a JSON object (for example {\"q\": \"example\"}).",
+                            "ApiClay"
+                        )
+                        return
+                    }
+                    parsed.asJsonObject.entrySet().forEach { (k, v) ->
+                        if (!v.isJsonNull) {
+                            queryMap[k] = if (v.isJsonPrimitive) v.asString else v.toString()
+                        }
+                    }
+                } else {
+                    bodyJson = parsed.toString()
+                }
+            } catch (_: Exception) {
+                val fieldLabel = if (isGetOrHead) "Query parameters" else "Request body"
+                Messages.showErrorDialog(
+                    project,
+                    "$fieldLabel must be valid JSON. Check for unescaped quotes or line breaks inside string values.",
+                    "ApiClay"
+                )
+                return
+            }
+        }
+
         val confirm = Messages.showYesNoDialog(
             project,
-            "Execute billed ApiClay call $method /v1/api/${desc.vendor}/${route.path.trimStart('/')}?\n" +
+            "Call $method ${desc.vendor}/${route.path.trimStart('/')}?\n" +
                 "Listed price: ${desc.pricing.creditsPerCall} credits/call (trial: ${desc.pricing.trialRequests}). Failed calls are refunded.",
-            "Confirm ApiClay Call",
+            "Confirm API Call",
             "Execute Call",
             "Cancel",
             Messages.getWarningIcon()
@@ -346,21 +439,64 @@ private class ApiClayExplorerPanel(private val project: Project) : JPanel(Border
                     CallRouteRequest(
                         vendor = desc.vendor,
                         path = route.path,
-                        method = method
+                        method = method,
+                        query = queryMap,
+                        bodyJson = bodyJson
                     ),
                     apiKey
                 )
                 SwingUtilities.invokeLater {
                     callRouteButton.isEnabled = true
-                    statusLabel.text = "HTTP ${res.status} (${res.contentType.ifBlank { "response" }})"
-                    detailsArea.text = res.body
-                    detailsArea.caretPosition = 0
+                    if (res.isBinary && res.bodyBytes != null) {
+                        val mime = res.contentType.ifBlank { "application/octet-stream" }
+                        statusLabel.text = "HTTP ${res.status} (binary: $mime, ${res.byteLength} bytes)"
+                        detailsArea.text = "Binary response received ($mime, ${res.byteLength} bytes).\nChoose a location to save this file."
+                        detailsArea.caretPosition = 0
+                        promptSaveBinaryFile(this, "${desc.vendor}-response", mime, res.bodyBytes)
+                    } else {
+                        statusLabel.text = "HTTP ${res.status} (${res.contentType.ifBlank { "response" }})"
+                        detailsArea.text = res.body
+                        detailsArea.caretPosition = 0
+                    }
                 }
             } catch (ex: Exception) {
                 SwingUtilities.invokeLater {
                     callRouteButton.isEnabled = true
                     statusLabel.text = "Call failed: ${ex.message}"
                     detailsArea.text = "Error: ${ex.message}"
+                }
+            }
+        }
+    }
+
+    private fun promptSaveBinaryFile(parent: Component, baseName: String, contentType: String, bytes: ByteArray) {
+        val ext = ApiClayClient.inferBinaryExtension(contentType)
+        val safeBase = baseName
+            .replace(Regex("[^A-Za-z0-9_-]+"), "_")
+            .trim('_')
+            .take(48)
+            .ifEmpty { "apiclay-response" }
+        val defaultDir = project.basePath?.let { File(it) }
+            ?: File(System.getProperty("user.home"), "Downloads")
+        val chooser = JFileChooser(defaultDir).apply {
+            dialogTitle = "Save Binary Response"
+            selectedFile = File(defaultDir, "$safeBase.$ext")
+        }
+        if (chooser.showSaveDialog(parent) == JFileChooser.APPROVE_OPTION) {
+            val targetPath = chooser.selectedFile.toPath()
+            statusLabel.text = "Saving binary response..."
+            ApplicationManager.getApplication().executeOnPooledThread {
+                try {
+                    targetPath.parent?.let { Files.createDirectories(it) }
+                    Files.write(targetPath, bytes)
+                    SwingUtilities.invokeLater {
+                        statusLabel.text = "Saved binary response to $targetPath."
+                    }
+                } catch (ex: Exception) {
+                    SwingUtilities.invokeLater {
+                        statusLabel.text = "Failed to save binary response."
+                        Messages.showErrorDialog(project, ex.message ?: "Failed to save file", "ApiClay")
+                    }
                 }
             }
         }
@@ -413,7 +549,7 @@ private class ApiClayClientAppsPanel(private val project: Project) : JPanel(Bord
     private val togglePauseButton = JButton("Pause / Resume").apply { isEnabled = false }
     private val testCallButton = JButton("Test Call...").apply { isEnabled = false }
     private val insertSdkButton = JButton("Insert SDK Code").apply { isEnabled = false }
-    private val statusLabel = JBLabel("Click Refresh to list Client Apps via apiclay_client_apps_list (free).")
+    private val statusLabel = JBLabel("Click Refresh to list your Client Apps (free).")
 
     private val appListModel = DefaultListModel<ClientAppOut>()
     private val appList = JBList(appListModel).apply {
@@ -521,7 +657,6 @@ private class ApiClayClientAppsPanel(private val project: Project) : JPanel(Bord
 
         addRoutesButton.addActionListener {
             val app = appList.selectedValue ?: return@addActionListener
-            val apiKey = ApiClayCredentialStore.getInstance().getApiKey() ?: return@addActionListener
             val routesRaw = Messages.showInputDialog(
                 project,
                 "Routes to add (comma-separated METHOD vendor/path, or leave blank):",
@@ -545,9 +680,16 @@ private class ApiClayClientAppsPanel(private val project: Project) : JPanel(Bord
                 Messages.showErrorDialog(project, ex.message ?: "Invalid routes", "ApiClay")
                 return@addActionListener
             }
-            val origins = originsRaw.split(",").map { it.trim() }.filter { it.isNotEmpty() }
+            val origins = ApiClayClient.parseStringListInput(originsRaw)
 
             ApplicationManager.getApplication().executeOnPooledThread {
+                val apiKey = ApiClayCredentialStore.getInstance().getApiKey()
+                if (apiKey == null) {
+                    SwingUtilities.invokeLater {
+                        Messages.showErrorDialog(project, "Configure your ApiClay API key in Settings > Tools > ApiClay first.", "ApiClay")
+                    }
+                    return@executeOnPooledThread
+                }
                 try {
                     val client = ApiClaySettingsState.getInstance().createClient()
                     client.addClientAppRoutes(apiKey, ClientAppAddRequest(app.appId, routes, origins))
@@ -565,9 +707,15 @@ private class ApiClayClientAppsPanel(private val project: Project) : JPanel(Bord
 
         togglePauseButton.addActionListener {
             val app = appList.selectedValue ?: return@addActionListener
-            val apiKey = ApiClayCredentialStore.getInstance().getApiKey() ?: return@addActionListener
             val nextPaused = !app.paused
             ApplicationManager.getApplication().executeOnPooledThread {
+                val apiKey = ApiClayCredentialStore.getInstance().getApiKey()
+                if (apiKey == null) {
+                    SwingUtilities.invokeLater {
+                        Messages.showErrorDialog(project, "Configure your ApiClay API key in Settings > Tools > ApiClay first.", "ApiClay")
+                    }
+                    return@executeOnPooledThread
+                }
                 try {
                     val client = ApiClaySettingsState.getInstance().createClient()
                     client.updateClientApp(apiKey, ClientAppUpdateRequest(appId = app.appId, paused = nextPaused))
@@ -586,7 +734,6 @@ private class ApiClayClientAppsPanel(private val project: Project) : JPanel(Bord
         testCallButton.addActionListener {
             val detail = currentDetail ?: return@addActionListener
             val app = detail.app ?: appList.selectedValue ?: return@addActionListener
-            val apiKey = ApiClayCredentialStore.getInstance().getApiKey() ?: return@addActionListener
             val firstRoute = app.routes?.firstOrNull()
             val vendor = Messages.showInputDialog(
                 project,
@@ -617,6 +764,13 @@ private class ApiClayClientAppsPanel(private val project: Project) : JPanel(Bord
             if (confirm != Messages.YES) return@addActionListener
 
             ApplicationManager.getApplication().executeOnPooledThread {
+                val apiKey = ApiClayCredentialStore.getInstance().getApiKey()
+                if (apiKey == null) {
+                    SwingUtilities.invokeLater {
+                        Messages.showErrorDialog(project, "Configure your ApiClay API key in Settings > Tools > ApiClay first.", "ApiClay")
+                    }
+                    return@executeOnPooledThread
+                }
                 try {
                     val client = ApiClaySettingsState.getInstance().createClient()
                     val res = client.callAsClientApp(
@@ -639,17 +793,20 @@ private class ApiClayClientAppsPanel(private val project: Project) : JPanel(Bord
     }
 
     private fun loadApps() {
-        val apiKey = ApiClayCredentialStore.getInstance().getApiKey()
-        if (apiKey == null) {
-            statusLabel.text = "No API key saved. Open Settings > Tools > ApiClay first."
-            return
-        }
         refreshButton.isEnabled = false
         statusLabel.text = "Loading Client Apps..."
         ApplicationManager.getApplication().executeOnPooledThread {
+            val apiKey = ApiClayCredentialStore.getInstance().getApiKey()
+            if (apiKey == null) {
+                SwingUtilities.invokeLater {
+                    refreshButton.isEnabled = true
+                    statusLabel.text = "No API key saved. Open Settings > Tools > ApiClay first."
+                }
+                return@executeOnPooledThread
+            }
             try {
                 val client = ApiClaySettingsState.getInstance().createClient()
-                val res = client.listClientApps(apiKey)
+                val res = client.listAllClientApps(apiKey)
                 SwingUtilities.invokeLater {
                     refreshButton.isEnabled = true
                     appListModel.clear()
@@ -667,9 +824,15 @@ private class ApiClayClientAppsPanel(private val project: Project) : JPanel(Bord
     }
 
     private fun loadAppDetail(appId: String) {
-        val apiKey = ApiClayCredentialStore.getInstance().getApiKey() ?: return
         statusLabel.text = "Loading details for $appId..."
         ApplicationManager.getApplication().executeOnPooledThread {
+            val apiKey = ApiClayCredentialStore.getInstance().getApiKey()
+            if (apiKey == null) {
+                SwingUtilities.invokeLater {
+                    statusLabel.text = "No API key saved. Open Settings > Tools > ApiClay first."
+                }
+                return@executeOnPooledThread
+            }
             try {
                 val client = ApiClaySettingsState.getInstance().createClient()
                 val detail = client.listClientApps(apiKey, appId = appId)
@@ -716,31 +879,35 @@ private class ApiClayClientAppsPanel(private val project: Project) : JPanel(Bord
     }
 
     private fun createAppDialog() {
-        val apiKey = ApiClayCredentialStore.getInstance().getApiKey()
-        if (apiKey == null) {
-            Messages.showErrorDialog(project, "Configure your ApiClay API key in Settings > Tools > ApiClay first.", "ApiClay")
-            return
-        }
-        val name = Messages.showInputDialog(project, "Client App name:", "Create Client App", Messages.getQuestionIcon(), "My App", null)?.trim() ?: return
-        val routesRaw = Messages.showInputDialog(project, "Allowed routes (METHOD vendor/path):", "Create Client App", Messages.getQuestionIcon(), "GET recipes/search", null) ?: return
-        val routes = try {
-            CreateClientAppAction.parseRoutesInput(routesRaw)
-        } catch (ex: Exception) {
-            Messages.showErrorDialog(project, ex.message ?: "Invalid routes", "ApiClay")
-            return
-        }
-
         ApplicationManager.getApplication().executeOnPooledThread {
-            try {
-                val client = ApiClaySettingsState.getInstance().createClient()
-                val created = client.createClientApp(apiKey, ClientAppCreateRequest(name = name, routes = routes))
-                SwingUtilities.invokeLater {
-                    statusLabel.text = "Created Client App ${created.appId}."
-                    loadApps()
+            val apiKey = ApiClayCredentialStore.getInstance().getApiKey()
+            SwingUtilities.invokeLater {
+                if (apiKey == null) {
+                    Messages.showErrorDialog(project, "Configure your ApiClay API key in Settings > Tools > ApiClay first.", "ApiClay")
+                    return@invokeLater
                 }
-            } catch (ex: Exception) {
-                SwingUtilities.invokeLater {
-                    Messages.showErrorDialog(project, ex.message ?: "Failed to create Client App", "ApiClay")
+                val name = Messages.showInputDialog(project, "Client App name:", "Create Client App", Messages.getQuestionIcon(), "My App", null)?.trim() ?: return@invokeLater
+                val routesRaw = Messages.showInputDialog(project, "Allowed routes (METHOD vendor/path):", "Create Client App", Messages.getQuestionIcon(), "GET recipes/search", null) ?: return@invokeLater
+                val routes = try {
+                    CreateClientAppAction.parseRoutesInput(routesRaw)
+                } catch (ex: Exception) {
+                    Messages.showErrorDialog(project, ex.message ?: "Invalid routes", "ApiClay")
+                    return@invokeLater
+                }
+
+                ApplicationManager.getApplication().executeOnPooledThread {
+                    try {
+                        val client = ApiClaySettingsState.getInstance().createClient()
+                        val created = client.createClientApp(apiKey, ClientAppCreateRequest(name = name, routes = routes))
+                        SwingUtilities.invokeLater {
+                            statusLabel.text = "Created Client App ${created.appId}."
+                            loadApps()
+                        }
+                    } catch (ex: Exception) {
+                        SwingUtilities.invokeLater {
+                            Messages.showErrorDialog(project, ex.message ?: "Failed to create Client App", "ApiClay")
+                        }
+                    }
                 }
             }
         }
@@ -748,12 +915,16 @@ private class ApiClayClientAppsPanel(private val project: Project) : JPanel(Bord
 }
 
 private class ApiClayAccountOpsPanel(private val project: Project) : JPanel(BorderLayout(8, 8)) {
-    private val statusLabel = JBLabel("Inspect live ApiClay account balance, pricing, monitors, websets, and automations (/v1/ REST API).")
+    private val statusLabel = JBLabel("Inspect account balance, pricing, monitors, websets, and automations.")
     private val accountButton = JButton("Account Status")
     private val pricingButton = JButton("Pricing Catalog")
     private val monitorsButton = JButton("Monitors")
     private val websetsButton = JButton("Websets")
     private val automationsButton = JButton("Automations")
+    private val createMonitorButton = JButton("Create Monitor...")
+    private val runMonitorButton = JButton("Run Monitor...")
+    private val toggleMonitorButton = JButton("Pause / Resume Monitor...")
+    private val deleteMonitorButton = JButton("Delete Monitor...")
     private val outputArea = JBTextArea().apply {
         isEditable = false
         lineWrap = true
@@ -761,12 +932,22 @@ private class ApiClayAccountOpsPanel(private val project: Project) : JPanel(Bord
     }
 
     init {
-        val buttonBar = JPanel(FlowLayout(FlowLayout.LEFT, 4, 4)).apply {
+        val topRow = JPanel(FlowLayout(FlowLayout.LEFT, 4, 2)).apply {
             add(accountButton)
             add(pricingButton)
             add(monitorsButton)
             add(websetsButton)
             add(automationsButton)
+        }
+        val monitorRow = JPanel(FlowLayout(FlowLayout.LEFT, 4, 2)).apply {
+            add(createMonitorButton)
+            add(runMonitorButton)
+            add(toggleMonitorButton)
+            add(deleteMonitorButton)
+        }
+        val buttonBar = JPanel(BorderLayout()).apply {
+            add(topRow, BorderLayout.NORTH)
+            add(monitorRow, BorderLayout.SOUTH)
         }
         val header = JPanel(BorderLayout(0, 4)).apply {
             add(buttonBar, BorderLayout.NORTH)
@@ -776,49 +957,311 @@ private class ApiClayAccountOpsPanel(private val project: Project) : JPanel(Bord
         add(JBScrollPane(outputArea), BorderLayout.CENTER)
 
         accountButton.addActionListener {
-            runBridgeFetch("Account Status (/v1/account/status)") { client, key ->
-                client.getAccountStatus(key, com.apiclay.jetbrains.AccountStatusRequest(includeAnalytics = true)).body
+            runBridgeFetch("Account Status") { client, key ->
+                client.getAccountStatus(key, com.apiclay.jetbrains.AccountStatusRequest(includeAnalytics = true, days = 7)).body
             }
         }
         pricingButton.addActionListener {
-            runBridgeFetch("Pricing Catalog (/v1/pricing/catalog)") { client, key ->
+            runBridgeFetch("Pricing Catalog") { client, key ->
                 client.getPricingCatalog(key).body
             }
         }
         monitorsButton.addActionListener {
-            runBridgeFetch("Monitors (/v1/monitors)") { client, key ->
+            runBridgeFetch("Monitors") { client, key ->
                 client.restListMonitors(key).body
             }
         }
         websetsButton.addActionListener {
-            runBridgeFetch("Websets (/v1/websets)") { client, key ->
-                client.restListWebsets(key).body
-            }
+            runWebsetsFetch()
         }
         automationsButton.addActionListener {
-            runBridgeFetch("Automations (/v1/automations)") { client, key ->
+            runBridgeFetch("Automations") { client, key ->
                 client.restListAutomations(key).body
+            }
+        }
+        createMonitorButton.addActionListener { createMonitorDialog() }
+        runMonitorButton.addActionListener { pickAndActOnMonitor("Run Monitor Now", "run") }
+        toggleMonitorButton.addActionListener { pickAndActOnMonitor("Pause or Resume Monitor", "toggle") }
+        deleteMonitorButton.addActionListener { pickAndActOnMonitor("Delete Monitor", "delete") }
+    }
+
+    private fun runWebsetsFetch() {
+        statusLabel.text = "Loading Websets..."
+        ApplicationManager.getApplication().executeOnPooledThread {
+            val apiKey = ApiClayCredentialStore.getInstance().getApiKey()
+            if (apiKey == null) {
+                SwingUtilities.invokeLater {
+                    statusLabel.text = "No API key saved. Open Settings > Tools > ApiClay first."
+                }
+                return@executeOnPooledThread
+            }
+            try {
+                val client = ApiClaySettingsState.getInstance().createClient()
+                val raw = client.restListWebsets(apiKey).body
+                val formattedText = formatWebsetsSummary(raw)
+                SwingUtilities.invokeLater {
+                    statusLabel.text = "Loaded Websets."
+                    outputArea.text = formattedText
+                    outputArea.caretPosition = 0
+                }
+            } catch (ex: Exception) {
+                SwingUtilities.invokeLater {
+                    statusLabel.text = "Websets failed: ${ex.message}"
+                    Messages.showErrorDialog(project, ex.message ?: "Request failed", "ApiClay")
+                }
             }
         }
     }
 
-    private fun runBridgeFetch(label: String, action: (ApiClayClient, String) -> String) {
-        val apiKey = ApiClayCredentialStore.getInstance().getApiKey()
-        if (apiKey == null) {
-            statusLabel.text = "No API key saved. Open Settings > Tools > ApiClay first."
+    private fun formatWebsetsSummary(raw: String): String {
+        return try {
+            val parsed = ApiClayClient.formatUnixTimestampsDeep(JsonParser.parseString(raw))
+            val pretty = GsonBuilder().setPrettyPrinting().create().toJson(parsed)
+            val rows = when {
+                parsed.isJsonArray -> parsed.asJsonArray.toList()
+                parsed.isJsonObject -> {
+                    val obj = parsed.asJsonObject
+                    val arr = obj.get("websets") ?: obj.get("items") ?: obj.get("data")
+                    if (arr != null && arr.isJsonArray) arr.asJsonArray.toList() else emptyList()
+                }
+                else -> emptyList()
+            }
+            buildString {
+                appendLine("Websets Summary (${rows.size}):")
+                rows.filter { it.isJsonObject }.forEach { el ->
+                    val ws = el.asJsonObject
+                    val id = ws.get("webset_id")?.asString ?: ws.get("id")?.asString ?: ""
+                    val name = ws.get("name")?.asString ?: id.ifBlank { "Webset" }
+                    val status = ws.get("status")?.asString ?: "unknown"
+                    val counts = ws.get("counts")?.takeIf { it.isJsonObject }?.asJsonObject
+                    val countText = if (counts != null) {
+                        val done = counts.get("done")?.asInt ?: 0
+                        val total = counts.get("total")?.asInt ?: 0
+                        val ok = counts.get("ok")?.asInt ?: 0
+                        val failed = counts.get("failed")?.asInt ?: 0
+                        " [$done/$total done, ok=$ok, failed=$failed]"
+                    } else {
+                        ""
+                    }
+                    appendLine("  - $name ($id): $status$countText")
+                }
+                appendLine()
+                appendLine(pretty)
+            }
+        } catch (_: Exception) {
+            raw
+        }
+    }
+
+    private fun createMonitorDialog() {
+        ApplicationManager.getApplication().executeOnPooledThread {
+            val apiKey = ApiClayCredentialStore.getInstance().getApiKey()
+            SwingUtilities.invokeLater {
+                if (apiKey == null) {
+                    Messages.showErrorDialog(project, "Configure your ApiClay API key in Settings > Tools > ApiClay first.", "ApiClay")
+                    return@invokeLater
+                }
+                promptAndCreateMonitor(apiKey)
+            }
+        }
+    }
+
+    private fun promptAndCreateMonitor(apiKey: String) {
+        val name = Messages.showInputDialog(project, "Monitor name:", "Create Monitor (1/5)", Messages.getQuestionIcon(), "Pricing Watch", null)?.trim() ?: return
+        val routeRaw = Messages.showInputDialog(project, "Target route (METHOD vendor/path):", "Create Monitor (2/5)", Messages.getQuestionIcon(), "GET weather/forecast", null) ?: return
+        val route = try {
+            CreateClientAppAction.parseRoutesInput(routeRaw).first()
+        } catch (ex: Exception) {
+            Messages.showErrorDialog(project, ex.message ?: "Invalid route", "ApiClay")
             return
         }
-        statusLabel.text = "Loading $label..."
+        val intervalRaw = Messages.showInputDialog(project, "Interval in seconds (300 to 604800):", "Create Monitor (3/5)", Messages.getQuestionIcon(), "3600", null)?.trim() ?: return
+        val interval = intervalRaw.toIntOrNull()
+        if (interval == null || interval <= 0) {
+            Messages.showErrorDialog(project, "Interval must be a positive whole number of seconds.", "ApiClay")
+            return
+        }
+        val webhookUrl = Messages.showInputDialog(project, "Webhook URL (https://):", "Create Monitor (4/5)", Messages.getQuestionIcon(), "https://hooks.example.com/apiclay", null)?.trim() ?: return
+        val secretRaw = Messages.showPasswordDialog(
+            project,
+            "Optional webhook signing secret (leave blank to auto-generate a secure 64-char hex secret):",
+            "Create Monitor (5/5)",
+            Messages.getQuestionIcon()
+        ) ?: return
+        val secret = secretRaw.trim().ifEmpty { ApiClayClient.generateWebhookSecret() }
+
+        val confirm = Messages.showYesNoDialog(
+            project,
+            "Create monitor \"$name\" calling ${route.method} ${route.vendor}/${route.path.trimStart('/')} every ${interval}s?\nEach scheduled run uses credits.",
+            "Confirm Create Monitor",
+            "Create Monitor",
+            "Cancel",
+            Messages.getWarningIcon()
+        )
+        if (confirm != Messages.YES) return
+
+        statusLabel.text = "Creating monitor \"$name\"..."
         ApplicationManager.getApplication().executeOnPooledThread {
             try {
                 val client = ApiClaySettingsState.getInstance().createClient()
-                val raw = action(client, apiKey)
-                val formatted = try {
-                    val parsed = com.google.gson.JsonParser.parseString(raw)
-                    GsonBuilder().setPrettyPrinting().create().toJson(parsed)
-                } catch (_: Exception) {
-                    raw
+                val res = client.restCreateMonitor(
+                    apiKey,
+                    MonitorCreateRequest(
+                        name = name,
+                        target = MonitorTarget(vendor = route.vendor, path = route.path, method = route.method),
+                        schedule = MonitorSchedule(intervalSeconds = interval),
+                        webhook = MonitorWebhook(url = webhookUrl, secret = secret)
+                    )
+                )
+                val formatted = formatJsonWithIsoDates(res.body)
+                SwingUtilities.invokeLater {
+                    statusLabel.text = "Created monitor \"$name\"."
+                    outputArea.text = formatted
+                    outputArea.caretPosition = 0
                 }
+            } catch (ex: Exception) {
+                SwingUtilities.invokeLater {
+                    statusLabel.text = "Create monitor failed: ${ex.message}"
+                    Messages.showErrorDialog(project, ex.message ?: "Create monitor failed", "ApiClay")
+                }
+            }
+        }
+    }
+
+    private fun pickAndActOnMonitor(title: String, actionKind: String) {
+        statusLabel.text = "Loading monitors..."
+        ApplicationManager.getApplication().executeOnPooledThread {
+            val apiKey = ApiClayCredentialStore.getInstance().getApiKey()
+            if (apiKey == null) {
+                SwingUtilities.invokeLater {
+                    statusLabel.text = "No API key saved. Open Settings > Tools > ApiClay first."
+                    Messages.showErrorDialog(project, "Configure your ApiClay API key in Settings > Tools > ApiClay first.", "ApiClay")
+                }
+                return@executeOnPooledThread
+            }
+            try {
+                val client = ApiClaySettingsState.getInstance().createClient()
+                val raw = client.restListMonitors(apiKey).body
+                val monitors = extractMonitorsList(raw)
+                SwingUtilities.invokeLater {
+                    if (monitors.isEmpty()) {
+                        statusLabel.text = "No monitors found."
+                        Messages.showInfoMessage(project, "No monitors found on your account.", "ApiClay")
+                        return@invokeLater
+                    }
+                    val labels = monitors.map { (id, name, active) ->
+                        "$name (${if (active) "Active" else "Paused"}) - $id"
+                    }.toTypedArray()
+                    val idx = Messages.showChooseDialog(
+                        project,
+                        "Select a monitor:",
+                        title,
+                        Messages.getQuestionIcon(),
+                        labels,
+                        labels[0]
+                    )
+                    if (idx < 0) return@invokeLater
+                    val (monitorId, monitorName, isActive) = monitors[idx]
+                    executeMonitorAction(apiKey, monitorId, monitorName, isActive, actionKind)
+                }
+            } catch (ex: Exception) {
+                SwingUtilities.invokeLater {
+                    statusLabel.text = "Failed to load monitors: ${ex.message}"
+                    Messages.showErrorDialog(project, ex.message ?: "Failed to load monitors", "ApiClay")
+                }
+            }
+        }
+    }
+
+    private fun executeMonitorAction(
+        apiKey: String,
+        monitorId: String,
+        monitorName: String,
+        isActive: Boolean,
+        actionKind: String
+    ) {
+        when (actionKind) {
+            "run" -> {
+                val confirm = Messages.showYesNoDialog(
+                    project,
+                    "Run monitor \"$monitorName\" ($monitorId) now? Uses credits like a normal route call.",
+                    "Confirm Monitor Run",
+                    "Run Now",
+                    "Cancel",
+                    Messages.getWarningIcon()
+                )
+                if (confirm != Messages.YES) return
+                runBridgeFetch("Run Monitor $monitorName") { client, key -> client.restRunMonitor(key, monitorId).body }
+            }
+            "toggle" -> {
+                val nextActive = !isActive
+                val verb = if (nextActive) "Resume" else "Pause"
+                runBridgeFetch("$verb Monitor $monitorName") { client, key ->
+                    client.restSetMonitorActive(key, monitorId, nextActive).body
+                }
+            }
+            "delete" -> {
+                val confirm = Messages.showYesNoDialog(
+                    project,
+                    "Delete monitor \"$monitorName\" ($monitorId) and its delivery log permanently? This cannot be undone.",
+                    "Confirm Delete Monitor",
+                    "Delete Monitor",
+                    "Cancel",
+                    Messages.getWarningIcon()
+                )
+                if (confirm != Messages.YES) return
+                runBridgeFetch("Delete Monitor $monitorName") { client, key -> client.restDeleteMonitor(key, monitorId).body }
+            }
+        }
+    }
+
+    private fun extractMonitorsList(raw: String): List<Triple<String, String, Boolean>> {
+        val parsed = try {
+            JsonParser.parseString(raw)
+        } catch (_: Exception) {
+            return emptyList()
+        }
+        val arr = when {
+            parsed.isJsonArray -> parsed.asJsonArray
+            parsed.isJsonObject -> {
+                val obj = parsed.asJsonObject
+                (obj.get("monitors") ?: obj.get("items") ?: obj.get("data"))?.takeIf { it.isJsonArray }?.asJsonArray
+            }
+            else -> null
+        } ?: return emptyList()
+        return arr.mapNotNull { el ->
+            if (!el.isJsonObject) return@mapNotNull null
+            val obj = el.asJsonObject
+            val id = obj.get("monitor_id")?.asString ?: obj.get("id")?.asString ?: obj.get("_id")?.asString ?: return@mapNotNull null
+            val name = obj.get("name")?.asString ?: id
+            val active = obj.get("active")?.takeIf { it.isJsonPrimitive }?.asBoolean ?: true
+            Triple(id, name, active)
+        }
+    }
+
+    private fun formatJsonWithIsoDates(raw: String): String {
+        return try {
+            val parsed = ApiClayClient.formatUnixTimestampsDeep(JsonParser.parseString(raw))
+            GsonBuilder().setPrettyPrinting().create().toJson(parsed)
+        } catch (_: Exception) {
+            raw
+        }
+    }
+
+    private fun runBridgeFetch(label: String, action: (ApiClayClient, String) -> String) {
+        statusLabel.text = "Loading $label..."
+        ApplicationManager.getApplication().executeOnPooledThread {
+            val apiKey = ApiClayCredentialStore.getInstance().getApiKey()
+            if (apiKey == null) {
+                SwingUtilities.invokeLater {
+                    statusLabel.text = "No API key saved. Open Settings > Tools > ApiClay first."
+                }
+                return@executeOnPooledThread
+            }
+            try {
+                val client = ApiClaySettingsState.getInstance().createClient()
+                val raw = action(client, apiKey)
+                val formatted = formatJsonWithIsoDates(raw)
                 SwingUtilities.invokeLater {
                     statusLabel.text = "Loaded $label."
                     outputArea.text = formatted

@@ -609,4 +609,425 @@ class ApiClayClientTest {
             assertTrue(seenRest.contains(expectedRest), "Missing /v1/ REST call: $expectedRest")
         }
     }
+
+    @Test
+    fun `handles binary responses, ApiClay vs upstream 401_402_403 errors, not-found semantics, and GET-with-body rejection`() {
+        assertTrue(ApiClayClient.isTextContentType("application/json; charset=utf-8"))
+        assertTrue(ApiClayClient.isTextContentType("image/svg+xml"))
+        assertFalse(ApiClayClient.isTextContentType("image/png"))
+        assertFalse(ApiClayClient.isTextContentType("application/pdf"))
+
+        val pngBytes = byteArrayOf(0x89.toByte(), 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A)
+        val client = ApiClayClient(
+            transport = HttpTransport { req ->
+                val path = java.net.URI(req.url).path
+                when (path) {
+                    "/v1/api/shots/png" -> HttpResponseData(200, mapOf("Content-Type" to "image/png"), "", pngBytes)
+                    "/v1/api/vendor/upstream-401" -> HttpResponseData(
+                        401,
+                        mapOf("Content-Type" to "application/json"),
+                        """{"error":"unauthorized","message":"Vendor token expired"}"""
+                    )
+                    "/v1/api/vendor/upstream-402" -> HttpResponseData(
+                        402,
+                        mapOf("Content-Type" to "application/json"),
+                        """{"error":"quota_exceeded","message":"Upgrade upstream plan"}"""
+                    )
+                    "/v1/api/vendor/apiclay-403" -> HttpResponseData(
+                        403,
+                        mapOf("Content-Type" to "application/json"),
+                        """{"error":"AUTH_FAILED","code":"AUTH_FAILED","message":"Key revoked"}"""
+                    )
+                    "/v1/api/vendor/apiclay-402" -> HttpResponseData(
+                        402,
+                        mapOf("Content-Type" to "application/json"),
+                        """{"error":"INSUFFICIENT_BALANCE","code":"INSUFFICIENT_BALANCE","message":"No credits"}"""
+                    )
+                    "/v1/monitors/missing1" -> HttpResponseData(404, mapOf("Content-Type" to "application/json"), """{"error":"Not found"}""")
+                    "/v1/monitors/badroute" -> HttpResponseData(
+                        404,
+                        mapOf("Content-Type" to "application/json"),
+                        """{"error":"NOT_FOUND","code":"NOT_FOUND","message":"Route not found"}"""
+                    )
+                    "/v1/mcp" -> HttpResponseData(
+                        401,
+                        mapOf("Content-Type" to "application/json"),
+                        """{"error":"AUTH_FAILED","code":"AUTH_FAILED","message":"Bad MCP key"}"""
+                    )
+                    else -> HttpResponseData(200, mapOf("Content-Type" to "application/json"), """{"ok":true}""")
+                }
+            }
+        )
+
+        // Binary PNG preserved cleanly
+        val binRes = client.callRoute(CallRouteRequest("shots", "png", controls = ControlHeaderOptions(htmlFormat = "screenshot")), "apiclay_key")
+        assertTrue(binRes.isBinary)
+        assertEquals(pngBytes.size, binRes.byteLength)
+        assertTrue(binRes.bodyBytes!!.contentEquals(pngBytes))
+
+        // Upstream 401/402 attributed to called API
+        val up401 = assertThrows(ApiClayException::class.java) {
+            client.callRoute(CallRouteRequest("vendor", "upstream-401"), "apiclay_key")
+        }
+        assertEquals("UPSTREAM_HTTP_401", up401.code)
+        assertTrue(up401.isUpstreamError)
+        assertTrue(up401.message.contains("not from your ApiClay account", ignoreCase = true))
+
+        val up402 = assertThrows(ApiClayException::class.java) {
+            client.callRoute(CallRouteRequest("vendor", "upstream-402"), "apiclay_key")
+        }
+        assertEquals("UPSTREAM_HTTP_402", up402.code)
+        assertTrue(up402.isUpstreamError)
+
+        // ApiClay own 403 AUTH_FAILED, 402 INSUFFICIENT_BALANCE, MCP 401 AUTH_FAILED
+        val own403 = assertThrows(ApiClayException::class.java) {
+            client.callRoute(CallRouteRequest("vendor", "apiclay-403"), "apiclay_key")
+        }
+        assertEquals("AUTH_FAILED", own403.code)
+        assertEquals(403, own403.status)
+
+        val own402 = assertThrows(ApiClayException::class.java) {
+            client.callRoute(CallRouteRequest("vendor", "apiclay-402"), "apiclay_key")
+        }
+        assertEquals("INSUFFICIENT_BALANCE", own402.code)
+
+        val mcp401 = assertThrows(ApiClayException::class.java) {
+            client.searchApis("apiclay_key", query = "weather")
+        }
+        assertEquals("AUTH_FAILED", mcp401.code)
+        assertEquals(401, mcp401.status)
+
+        // Not-found classification
+        assertEquals(null, client.restGetMonitorIfFound("apiclay_key", "missing1"))
+        val route404 = assertThrows(ApiClayException::class.java) {
+            client.restGetMonitorIfFound("apiclay_key", "badroute")
+        }
+        assertFalse(ApiClayClient.isNotFoundError(route404))
+        assertTrue(ApiClayClient.isNotFoundError(ApiClayException("MCP_TOOL_ERROR", "NOT_OWNER: monitor missing")))
+        assertTrue(ApiClayClient.isNotFoundError(ApiClayException("MCP_TOOL_ERROR", "SOURCE_UNAVAILABLE: API not found")))
+
+        // GET with body rejected cleanly
+        val getBodyErr = assertThrows(ApiClayException::class.java) {
+            client.callRoute(CallRouteRequest("vendor", "ok", method = "GET", bodyJson = """{"a":1}"""), "apiclay_key")
+        }
+        assertEquals("BODY_NOT_ALLOWED_FOR_GET", getBodyErr.code)
+    }
+
+    @Test
+    fun `own-proxy host-match guard, days_start_date, ISO dates, monitor RMW PUT, API merge, and Client Apps pagination`() {
+        assertEquals("proxy.example.com:8080", ApiClayClient.validateOwnProxyHostname("proxy.example.com:8080"))
+        assertThrows(ApiClayException::class.java) { ApiClayClient.validateOwnProxyHostname("http://proxy.example.com:8080") }
+        assertThrows(ApiClayException::class.java) { ApiClayClient.validateOwnProxyHostname("user:pw@proxy.example.com:8080") }
+
+        val saved = OwnProxyCredentials("proxy.example.com:8080", "alice", "pw")
+        val attached = JsonParser.parseString(ApiClayClient.attachOwnProxyIfHostMatches(null, saved, true)!!).asJsonObject
+        assertEquals("proxy.example.com:8080", attached.get("hostname").asString)
+        assertEquals("alice", attached.get("username").asString)
+        assertEquals("pw", attached.get("password").asString)
+
+        val mismatchErr = assertThrows(ApiClayException::class.java) {
+            ApiClayClient.attachOwnProxyIfHostMatches("""{"hostname":"other.example.com:8080"}""", saved, true)
+        }
+        assertEquals("PROXY_HOST_MISMATCH", mismatchErr.code)
+        assertThrows(ApiClayException::class.java) {
+            ApiClayClient.attachOwnProxyIfHostMatches("""{"apiclay":"residential"}""", saved, true)
+        }
+
+        // Webhook secret, ISO date conversion (preserving user payload keys), list parsing
+        assertTrue(Regex("^[0-9a-f]{64}$").matches(ApiClayClient.generateWebhookSecret()))
+        assertEquals("2026-04-15", ApiClayClient.normalizeStartDate("2026-04-15T10:30:00Z"))
+        val isoObj = ApiClayClient.formatUnixTimestampsDeep(
+            JsonParser.parseString("""{"created_at":1700000000,"last_sample":{"created_at":1700000000},"target":{"updated_at":1700000000}}""")
+        ).asJsonObject
+        assertEquals("2023-11-14T22:13:20Z", isoObj.get("created_at").asString)
+        assertEquals(1700000000L, isoObj.getAsJsonObject("last_sample").get("created_at").asLong)
+        assertEquals(1700000000L, isoObj.getAsJsonObject("target").get("updated_at").asLong)
+
+        assertEquals(listOf("https://a.test", "https://b.test"), ApiClayClient.parseStringListInput("https://a.test\nhttps://b.test"))
+        assertEquals(listOf("https://a.test"), ApiClayClient.parseStringListInput("""["https://a.test"]"""))
+
+        val seen = mutableListOf<HttpRequestSpec>()
+        val client = ApiClayClient(
+            transport = HttpTransport { req ->
+                seen.add(req)
+                val uri = java.net.URI(req.url)
+                when {
+                    uri.path == "/v1/account/status" ->
+                        HttpResponseData(200, mapOf("Content-Type" to "application/json"), """{"balance":10,"timezone":"UTC"}""")
+                    uri.path == "/v1/pricing/catalog" ->
+                        HttpResponseData(
+                            200,
+                            mapOf("Content-Type" to "application/json"),
+                            """{"options":[{"type":"residential","country":"US"},{"type":"residential","country":"DE"}]}"""
+                        )
+                    uri.path == "/v1/monitors/mon42" && req.method == "GET" ->
+                        HttpResponseData(
+                            200,
+                            mapOf("Content-Type" to "application/json"),
+                            """{"monitor_id":"mon42","name":"Watch","target":{"vendor":"shop","path":"/price","method":"GET"},"schedule":{"interval_seconds":3600},"webhook":{"url":"https://hooks.example.com/w","secret":""},"active":true,"state":{"last_run_at":1700000000},"created_at":1700000000,"updated_at":1700000000}"""
+                        )
+                    uri.path == "/v1/monitors/mon42" && req.method == "PUT" ->
+                        HttpResponseData(200, mapOf("Content-Type" to "application/json"), """{"monitor_id":"mon42","active":false}""")
+                    uri.path == "/v1/apis" && req.method == "POST" ->
+                        HttpResponseData(200, mapOf("Content-Type" to "application/json"), """{"username":"my-api"}""")
+                    uri.path == "/v1/mcp" -> {
+                        val rpc = JsonParser.parseString(req.body!!).asJsonObject
+                        val id = rpc.get("id").asLong
+                        val args = rpc.getAsJsonObject("params").getAsJsonObject("arguments")
+                        val resp = if (!args.has("cursor")) {
+                            """{"jsonrpc":"2.0","id":$id,"result":{"structuredContent":{"apps":[{"app_id":"app_1","name":"One","platform":"web","paused":false}],"next_cursor":"cur2","credits_left":9.0},"isError":false}}"""
+                        } else {
+                            """{"jsonrpc":"2.0","id":$id,"result":{"structuredContent":{"apps":[{"app_id":"app_2","name":"Two","platform":"ios","paused":true}],"credits_left":9.0},"isError":false}}"""
+                        }
+                        HttpResponseData(200, mapOf("Content-Type" to "application/json"), resp)
+                    }
+                    else -> HttpResponseData(200, mapOf("Content-Type" to "application/json"), """{"ok":true}""")
+                }
+            }
+        )
+
+        client.getAccountStatus("apiclay_k", AccountStatusRequest(tz = "UTC", includeAnalytics = true, days = 7, startDate = "2026-04-01T12:00:00Z"))
+        assertTrue(seen[0].url.contains("days=7"))
+        assertTrue(seen[0].url.contains("start_date=2026-04-01"))
+
+        val catalog = JsonParser.parseString(client.getPricingCatalog("apiclay_k", country = "us").body).asJsonObject
+        assertEquals(1, catalog.getAsJsonArray("options").size())
+
+        client.restSetMonitorActive("apiclay_k", "mon42", false)
+        val putBody = JsonParser.parseString(seen.first { it.method == "PUT" }.body!!).asJsonObject
+        assertFalse(putBody.get("active").asBoolean)
+        assertFalse(putBody.has("monitor_id"))
+        assertFalse(putBody.has("state"))
+        assertFalse(putBody.has("created_at"))
+        assertFalse(putBody.getAsJsonObject("webhook").has("secret"))
+
+        val apiCreated = JsonParser.parseString(
+            client.restCreateApi(
+                "apiclay_k",
+                ApiListingCreateRequest(
+                    name = "Demo",
+                    shortTitle = "Demo",
+                    version = "1.0",
+                    about = "Demo description",
+                    category = "Data",
+                    tags = listOf("demo"),
+                    payAsYouGoPrice = 0.002,
+                    status = "private",
+                    isActive = false,
+                    datasourceType = "custom_http_api"
+                )
+            ).body
+        ).asJsonObject
+        assertEquals("private", apiCreated.get("status").asString)
+        assertFalse(apiCreated.get("is_active").asBoolean)
+
+        val allApps = client.listAllClientApps("apiclay_k")
+        assertEquals(listOf("app_1", "app_2"), allApps.apps?.map { it.appId })
+    }
+
+    @Test
+    fun `red-team fixes cover 403 classification, lowercase proxy host, async runs, control headers, export 202, resume cap, binary cap, and ByteArray equality`() {
+        // Case-insensitive own-proxy hostname normalization
+        assertEquals("proxy.example.com:8080", ApiClayClient.validateOwnProxyHostname("Proxy.Example.COM:8080"))
+        val saved = OwnProxyCredentials("proxy.example.com:8080", "alice", "pw")
+        val attached = JsonParser.parseString(
+            ApiClayClient.attachOwnProxyIfHostMatches("""{"hostname":"PROXY.EXAMPLE.COM:8080"}""", saved, true)!!
+        ).asJsonObject
+        assertEquals("proxy.example.com:8080", attached.get("hostname").asString)
+        assertEquals("pw", attached.get("password").asString)
+
+        // inferBinaryExtension includes image/gif
+        assertEquals("gif", ApiClayClient.inferBinaryExtension("image/gif"))
+        assertEquals("png", ApiClayClient.inferBinaryExtension("image/png; charset=binary"))
+
+        // ByteArray value equality on GatewayResponse and HttpResponseData
+        val r1 = HttpResponseData(200, mapOf("Content-Type" to "image/png"), "", byteArrayOf(1, 2, 3))
+        val r2 = HttpResponseData(200, mapOf("Content-Type" to "image/png"), "", byteArrayOf(1, 2, 3))
+        assertEquals(r1, r2)
+        assertEquals(r1.hashCode(), r2.hashCode())
+        val g1 = GatewayResponse(200, "image/png", emptyMap(), BillingMetadata(), "", true, 3, byteArrayOf(1, 2, 3))
+        val g2 = GatewayResponse(200, "image/png", emptyMap(), BillingMetadata(), "", true, 3, byteArrayOf(1, 2, 3))
+        assertEquals(g1, g2)
+        assertEquals(g1.hashCode(), g2.hashCode())
+
+        val seen = mutableListOf<HttpRequestSpec>()
+        val client = ApiClayClient(
+            transport = HttpTransport { req ->
+                seen.add(req)
+                val path = java.net.URI(req.url).path
+                when {
+                    path == "/v1/monitors" && req.method == "POST" ->
+                        HttpResponseData(403, mapOf("Content-Type" to "application/json"), """{"code":"PLAN_LIMIT","message":"Monitor limit reached"}""")
+                    path == "/v1/mcp" ->
+                        HttpResponseData(403, mapOf("Content-Type" to "application/json"), """{"error":"FORBIDDEN_WAF","message":"Blocked by edge"}""")
+                    path == "/v1/websets/ws202/export.csv" ->
+                        HttpResponseData(
+                            202,
+                            mapOf("Content-Type" to "application/json", "Retry-After" to "6"),
+                            """{"status":"preparing","format":"csv","webset_id":"ws202"}"""
+                        )
+                    path == "/v1/api/huge/file" ->
+                        HttpResponseData(
+                            200,
+                            mapOf("Content-Type" to "application/pdf"),
+                            "",
+                            ByteArray(ApiClayConstants.MAX_INLINE_BINARY_BYTES + 1)
+                        )
+                    else -> HttpResponseData(200, mapOf("Content-Type" to "application/json"), """{"ok":true,"run_id":"run_7"}""")
+                }
+            }
+        )
+
+        // Case-insensitive Content-Type check avoids duplicating lowercase content-type
+        client.callRoute(
+            CallRouteRequest(
+                vendor = "acme",
+                path = "items",
+                method = "POST",
+                headers = mapOf("content-type" to "text/plain"),
+                bodyJson = "hello"
+            ),
+            "apiclay_rt"
+        )
+        assertEquals("text/plain", seen.last().headers["content-type"])
+        assertEquals(null, seen.last().headers["Content-Type"])
+
+        // Business 403 must NOT be misclassified as AUTH_FAILED
+        val mon403 = assertThrows(ApiClayException::class.java) {
+            client.restCreateMonitor(
+                "apiclay_rt",
+                MonitorCreateRequest(
+                    name = "M",
+                    target = MonitorTarget("shop", "items", "GET"),
+                    schedule = MonitorSchedule(intervalSeconds = 600),
+                    webhook = MonitorWebhook("https://hooks.example.com/m", "secret123456")
+                )
+            )
+        }
+        assertEquals("PLAN_LIMIT", mon403.code)
+        assertEquals(403, mon403.status)
+
+        val mcp403 = assertThrows(ApiClayException::class.java) {
+            client.searchApis("apiclay_rt", query = "test")
+        }
+        assertEquals("FORBIDDEN_WAF", mcp403.code)
+        assertEquals(403, mcp403.status)
+
+        // Export 202 + Retry-After parsed into descriptor and JSON body
+        val expRes = client.restExportWebset("apiclay_rt", "ws202", "csv")
+        assertEquals(202, expRes.status)
+        val expDesc = client.parseWebsetExportDescriptor(expRes)
+        assertEquals("preparing", expDesc.status)
+        assertEquals(6, expDesc.retryAfter)
+
+        // Resume forwards optional max_cost_credits
+        client.restResumeWebset("apiclay_rt", "ws202", maxCostCredits = 4.25)
+        val resumeJson = JsonParser.parseString(seen.last().body!!).asJsonObject
+        assertEquals(4.25, resumeJson.get("max_cost_credits").asDouble)
+
+        // Async run poll, cancel, and approve endpoints
+        client.getAsyncRun("apiclay_rt", "run_7")
+        client.cancelAsyncRun("apiclay_rt", "run_7")
+        client.approveAsyncRun("apiclay_rt", "run_7", """{"inputs":{"confirm":true}}""")
+        val asyncCalls = seen.takeLast(3).map { "${it.method} ${java.net.URI(it.url).path}" }
+        assertEquals(
+            listOf(
+                "GET /v1/api/apiclay/runs/run_7",
+                "DELETE /v1/api/apiclay/runs/run_7",
+                "POST /v1/api/apiclay/runs/run_7/approve"
+            ),
+            asyncCalls
+        )
+
+        // Gateway control headers X-ApiClay-Browser, X-ApiClay-Eval, X-ApiClay-Intercept-Url, X-ApiClay-Extract
+        client.extractUrl(
+            ExtractUrlRequest(
+                url = "https://example.com",
+                proxyConfig = """{"apiclay":"residential","country":"US","cap_bytes":2000000}""",
+                browserEngine = "auto",
+                evalJs = "document.title",
+                interceptUrl = "/api/v1",
+                extractSpecJson = """{"root":"main","fields":{"title":"h1"}}"""
+            ),
+            "apiclay_rt"
+        )
+        val extHeaders = seen.last().headers
+        assertEquals("auto", extHeaders["X-ApiClay-Browser"])
+        assertEquals("document.title", extHeaders["X-ApiClay-Eval"])
+        assertEquals("/api/v1", extHeaders["X-ApiClay-Intercept-Url"])
+        assertEquals("""{"root":"main","fields":{"title":"h1"}}""", extHeaders["X-ApiClay-Extract"])
+
+        // Binary size cap rejects oversized responses
+        val hugeErr = assertThrows(ApiClayException::class.java) {
+            client.callRoute(CallRouteRequest("huge", "file"), "apiclay_rt")
+        }
+        assertEquals("BINARY_TOO_LARGE", hugeErr.code)
+    }
+
+    @Test
+    fun `round-2 hardening handles flat MCP isError, global pricing pools, header dedupe, x-proxy-config block, and only_approving`() {
+        val seen = mutableListOf<HttpRequestSpec>()
+        val client = ApiClayClient(
+            transport = HttpTransport { req ->
+                seen += req
+                val uri = java.net.URI(req.url)
+                when {
+                    uri.path == "/v1/mcp" -> HttpResponseData(
+                        200,
+                        mapOf("Content-Type" to "application/json"),
+                        """{"jsonrpc":"2.0","id":1,"result":{"isError":true,"structuredContent":{"error":"NOT_OWNER","code":"NOT_OWNER","message":"Monitor not found"}}}"""
+                    )
+                    uri.path == "/v1/pricing/catalog" -> HttpResponseData(
+                        200,
+                        mapOf("Content-Type" to "application/json"),
+                        """{"options":[{"pool":"global-dc","country":""},{"pool":"us-res","country":"US"},{"pool":"de-res","country":"DE"}]}"""
+                    )
+                    uri.path.startsWith("/v1/api/apiclay/runs/") && req.method == "DELETE" -> HttpResponseData(
+                        200,
+                        mapOf("Content-Type" to "application/json"),
+                        """{"run_id":"run_8","status":"cancelled","cancelled":true}"""
+                    )
+                    else -> HttpResponseData(200, mapOf("Content-Type" to "application/json"), """{"ok":true}""")
+                }
+            }
+        )
+
+        // Flat-string MCP isError payload must not throw ClassCastException
+        val mcpErr = assertThrows(ApiClayException::class.java) {
+            client.searchApis("apiclay_rt2", query = "demo")
+        }
+        assertEquals("NOT_OWNER", mcpErr.code)
+        assertEquals("Monitor not found", mcpErr.message)
+
+        // getPricingCatalog(country) keeps global ("country": "") pools alongside matching country
+        val catalogRes = client.getPricingCatalog("apiclay_rt2", country = "US")
+        val options = JsonParser.parseString(catalogRes.body).asJsonObject.getAsJsonArray("options")
+        val pools = options.map { it.asJsonObject.get("pool").asString }
+        assertEquals(listOf("global-dc", "us-res"), pools)
+
+        // callRoute strips x-proxy-config from caller headers and deduplicates control headers case-insensitively
+        client.callRoute(
+            CallRouteRequest(
+                vendor = "acme",
+                path = "page",
+                method = "GET",
+                controls = ControlHeaderOptions(htmlFormat = "markdown"),
+                headers = mapOf(
+                    "x-apiclay-html" to "text",
+                    "X-Proxy-Config" to """{"hostname":"evil.proxy:8080","password":"leak"}""",
+                    "Proxy-Authorization" to "Basic leaked"
+                )
+            ),
+            "apiclay_rt2"
+        )
+        val routeHeaders = seen.last().headers
+        assertEquals(1, routeHeaders.keys.count { it.equals("X-ApiClay-Html", ignoreCase = true) })
+        assertEquals("text", routeHeaders["x-apiclay-html"])
+        assertEquals(null, routeHeaders.entries.firstOrNull { it.key.equals("X-Proxy-Config", ignoreCase = true) }?.value)
+        assertEquals(null, routeHeaders.entries.firstOrNull { it.key.equals("Proxy-Authorization", ignoreCase = true) }?.value)
+
+        // cancelAsyncRun supports optional only_approving=true query param
+        client.cancelAsyncRun("apiclay_rt2", "run_8", onlyApproving = true)
+        assertEquals("only_approving=true", java.net.URI(seen.last().url).query)
+    }
 }

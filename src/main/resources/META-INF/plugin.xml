@@ -73,28 +73,28 @@
                     description="Export a secret-free ApiClay Streamable HTTP MCP configuration (https://api.apiclay.com/v1/mcp)"/>
             <action id="ApiClay.CreateClientAppAction"
                     class="com.apiclay.jetbrains.actions.CreateClientAppAction"
-                    text="Create ApiClay Client App..."
-                    description="Create a public web, iOS, or Android Client App via apiclay_client_app_create"/>
+                    text="Create Client App..."
+                    description="Create a public web, iOS, or Android Client App (free)"/>
             <action id="ApiClay.CallAsClientAppAction"
                     class="com.apiclay.jetbrains.actions.CallAsClientAppAction"
                     text="Test Call as Client App..."
-                    description="Run a billed test call as a Client App via apiclay_client_app_call"/>
+                    description="Run a live test call as a Client App (uses credits)"/>
             <action id="ApiClay.InsertClientAppSnippetAction"
                     class="com.apiclay.jetbrains.actions.InsertClientAppSnippetAction"
                     text="Insert @apiclay/web Client App Snippet..."
                     description="Insert a browser-safe @apiclay/web Client App snippet using a public App ID (app_...)"/>
             <action id="ApiClay.ExtractUrlAction"
                     class="com.apiclay.jetbrains.actions.ExtractUrlAction"
-                    text="Extract URL via ApiClay..."
-                    description="Extract structured JSON, Markdown, or text from a webpage via /v1/api/apiclay/extract"/>
+                    text="Extract Webpage URL..."
+                    description="Extract structured JSON, Markdown, or text from a webpage (uses credits)"/>
             <action id="ApiClay.AccountStatusAction"
                     class="com.apiclay.jetbrains.actions.AccountStatusAction"
                     text="Account Status &amp; Pricing Catalog..."
-                    description="Inspect ApiClay account balance (/v1/account/status) and proxy/browser pricing (/v1/pricing/catalog)"/>
+                    description="Inspect account credit balance, usage summary, and proxy or browser pricing (free)"/>
             <action id="ApiClay.ImportSpecAction"
                     class="com.apiclay.jetbrains.actions.ImportSpecAction"
                     text="Import API Spec to Route Drafts..."
-                    description="Parse cURL, OpenAPI, Postman, HAR, or Chrome Recorder text into route drafts via POST /v1/import"/>
+                    description="Parse cURL, OpenAPI, Postman, HAR, or Chrome Recorder text into route drafts (free)"/>
         </group>
     </actions>
 </idea-plugin>

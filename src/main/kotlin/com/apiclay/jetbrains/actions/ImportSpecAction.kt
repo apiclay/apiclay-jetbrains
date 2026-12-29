@@ -10,37 +10,48 @@ import com.intellij.openapi.actionSystem.AnAction
 import com.intellij.openapi.actionSystem.AnActionEvent
 import com.intellij.openapi.actionSystem.CommonDataKeys
 import com.intellij.openapi.application.ApplicationManager
+import com.intellij.openapi.fileEditor.FileEditorManager
 import com.intellij.openapi.ide.CopyPasteManager
 import com.intellij.openapi.project.DumbAware
+import com.intellij.openapi.project.Project
 import com.intellij.openapi.ui.Messages
+import com.intellij.testFramework.LightVirtualFile
 import java.awt.datatransfer.StringSelection
 import javax.swing.SwingUtilities
 
 /**
  * Parses a cURL command, OpenAPI/Swagger spec, Postman collection, HAR file, or Chrome Recorder
- * export into ApiClay route drafts via POST /v1/import (free; nothing is called or saved).
+ * export into route drafts (free; nothing is called or saved) and opens the full JSON in an editor tab.
  */
 class ImportSpecAction : AnAction(), DumbAware {
     override fun actionPerformed(e: AnActionEvent) {
         val project = e.project
-        val apiKey = ApiClayCredentialStore.getInstance().getApiKey()
-        if (apiKey == null) {
-            Messages.showErrorDialog(
-                project,
-                "Configure your ApiClay API key in Settings > Tools > ApiClay (PasswordSafe) first.",
-                "ApiClay"
-            )
-            return
-        }
-
         val editor = e.getData(CommonDataKeys.EDITOR)
         val initialContent = editor?.selectionModel?.selectedText?.takeIf { it.isNotBlank() }
             ?: editor?.document?.text?.takeIf { it.isNotBlank() && it.length <= 50_000 }
             ?: ""
 
+        ApplicationManager.getApplication().executeOnPooledThread {
+            val apiKey = ApiClayCredentialStore.getInstance().getApiKey()
+            SwingUtilities.invokeLater {
+                if (apiKey == null) {
+                    Messages.showErrorDialog(
+                        project,
+                        "Configure your ApiClay API key in Settings > Tools > ApiClay (PasswordSafe) first.",
+                        "ApiClay"
+                    )
+                    return@invokeLater
+                }
+                promptAndImport(project, apiKey, initialContent)
+            }
+        }
+    }
+
+    private fun promptAndImport(project: Project?, apiKey: String, initialContent: String) {
+
         val kindIdx = Messages.showChooseDialog(
             project,
-            "Spec format (live_url is not supported):",
+            "Spec format:",
             "Import API Spec into Route Drafts (1/2)",
             Messages.getQuestionIcon(),
             ApiClayConstants.IMPORT_KINDS.toTypedArray(),
@@ -73,11 +84,16 @@ class ImportSpecAction : AnAction(), DumbAware {
                 }
                 SwingUtilities.invokeLater {
                     CopyPasteManager.getInstance().setContents(StringSelection(formatted))
-                    Messages.showInfoMessage(
-                        project,
-                        formatted.take(2500) + "\n\n(Full route drafts JSON copied to clipboard.)",
-                        "ApiClay Imported Route Drafts"
-                    )
+                    if (project != null) {
+                        val vf = LightVirtualFile("apiclay-route-drafts.json", formatted)
+                        FileEditorManager.getInstance(project).openFile(vf, true)
+                    } else {
+                        Messages.showInfoMessage(
+                            null,
+                            "Full route drafts JSON copied to clipboard.",
+                            "Imported Route Drafts"
+                        )
+                    }
                 }
             } catch (ex: Exception) {
                 SwingUtilities.invokeLater {

@@ -9,7 +9,8 @@ This document explains what data the ApiClay plugin for IntelliJ IDEA, PyCharm, 
 ## Local Storage and Credentials
 
 - **API Key (`PasswordSafe`)**: Your personal ApiClay buyer API key (`apiclay_*`) is stored exclusively in JetBrains `PasswordSafe` (OS Keychain or KeePass). It is never written to `apiclay.xml`, project files, or exported `.mcp.json` configurations.
-- **Non-Secret Settings**: Gateway base URL, default render mode, default HTML output format, default proxy JSON, optional public Client App ID (`app_...`), and timeout settings are saved in IDE application settings (`apiclay.xml`).
+- **Own Proxy Credentials (`PasswordSafe`, Optional)**: Optional own-proxy credentials (host:port, username, password) configured in Settings are stored exclusively in JetBrains `PasswordSafe` (never in `apiclay.xml`) and are sent only when you explicitly choose your own proxy for the matching host.
+- **Non-Secret Settings**: Default HTML output format, default render mode, default non-secret proxy JSON, optional public Client App ID (`app_...`), timeout, and advanced gateway base URL settings are saved in IDE application settings (`apiclay.xml`).
 - **Revocable Access**: This plugin authenticates using your personal buyer API key stored in JetBrains `PasswordSafe`, which can be managed and revoked anytime at [https://apiclay.com/dashboard/keys](https://apiclay.com/dashboard/keys).
 
 ## Network Transmission and Upstream API Forwarding

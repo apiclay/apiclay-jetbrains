@@ -30,6 +30,20 @@ object SnippetGenerator {
 
     fun shellQuote(value: String): String = "'${value.replace("'", "'\\''")}'"
 
+    private fun escapeKotlinString(value: String): String = buildString(value.length) {
+        for (ch in value) {
+            when (ch) {
+                '\\' -> append("\\\\")
+                '"' -> append("\\\"")
+                '$' -> append("\\\$")
+                '\r' -> append("\\r")
+                '\n' -> append("\\n")
+                '\t' -> append("\\t")
+                else -> append(ch)
+            }
+        }
+    }
+
     fun generateClientAppSnippet(
         appId: String,
         vendor: String,
@@ -168,6 +182,7 @@ object SnippetGenerator {
         val client = ApiClayClient(baseUrl = baseUrl)
         val safeMethod = ApiClayClient.validateMethod(method)
         val fullUrl = client.buildGatewayUrl(vendor, routePath, query)
+        val escapedUrl = escapeKotlinString(fullUrl)
         return """
             |import java.net.URI
             |import java.net.http.HttpClient
@@ -176,7 +191,7 @@ object SnippetGenerator {
             |
             |val apiKey = System.getenv("APICLAY_API_KEY") ?: error("Set APICLAY_API_KEY in your environment")
             |val request = HttpRequest.newBuilder()
-            |    .uri(URI.create("$fullUrl"))
+            |    .uri(URI.create("$escapedUrl"))
             |    .header("Authorization", "Bearer ${'$'}apiKey")
             |    .method("$safeMethod", HttpRequest.BodyPublishers.noBody())
             |    .build()

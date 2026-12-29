@@ -1,5 +1,6 @@
 package com.apiclay.jetbrains.actions
 
+import com.apiclay.jetbrains.ApiClayClient
 import com.apiclay.jetbrains.ApiClayConstants
 import com.apiclay.jetbrains.ApiClayCredentialStore
 import com.apiclay.jetbrains.ApiClaySettingsState
@@ -12,8 +13,10 @@ import com.intellij.openapi.actionSystem.AnActionEvent
 import com.intellij.openapi.actionSystem.CommonDataKeys
 import com.intellij.openapi.application.ApplicationManager
 import com.intellij.openapi.command.WriteCommandAction
+import com.intellij.openapi.editor.Editor
 import com.intellij.openapi.ide.CopyPasteManager
 import com.intellij.openapi.project.DumbAware
+import com.intellij.openapi.project.Project
 import com.intellij.openapi.ui.Messages
 import java.awt.datatransfer.StringSelection
 import javax.swing.SwingUtilities
@@ -25,15 +28,24 @@ import javax.swing.SwingUtilities
 class CreateClientAppAction : AnAction(), DumbAware {
     override fun actionPerformed(e: AnActionEvent) {
         val project = e.project
-        val apiKey = ApiClayCredentialStore.getInstance().getApiKey()
-        if (apiKey == null) {
-            Messages.showErrorDialog(
-                project,
-                "Configure your ApiClay API key in Settings > Tools > ApiClay (PasswordSafe) first.",
-                "ApiClay"
-            )
-            return
+        val editor = e.getData(CommonDataKeys.EDITOR)
+        ApplicationManager.getApplication().executeOnPooledThread {
+            val apiKey = ApiClayCredentialStore.getInstance().getApiKey()
+            SwingUtilities.invokeLater {
+                if (apiKey == null) {
+                    Messages.showErrorDialog(
+                        project,
+                        "Configure your ApiClay API key in Settings > Tools > ApiClay (PasswordSafe) first.",
+                        "ApiClay"
+                    )
+                    return@invokeLater
+                }
+                promptAndCreate(project, editor, apiKey)
+            }
         }
+    }
+
+    private fun promptAndCreate(project: Project?, editor: Editor?, apiKey: String) {
 
         val name = Messages.showInputDialog(
             project,
@@ -74,18 +86,17 @@ class CreateClientAppAction : AnAction(), DumbAware {
         val origins = if (platform == "web") {
             val originsRaw = Messages.showInputDialog(
                 project,
-                "Optional comma-separated https:// web origins (http://localhost works automatically):",
-                "Create ApiClay Client App (4/4)",
+                "Optional https:// web origins separated by commas or line breaks (http://localhost works automatically):",
+                "Create Client App (4/4)",
                 Messages.getQuestionIcon(),
                 "",
                 null
             ) ?: return
-            originsRaw.split(",").map { it.trim() }.filter { it.isNotEmpty() }
+            ApiClayClient.parseStringListInput(originsRaw)
         } else {
             emptyList()
         }
 
-        val editor = e.getData(CommonDataKeys.EDITOR)
         ApplicationManager.getApplication().executeOnPooledThread {
             try {
                 val client = ApiClaySettingsState.getInstance().createClient()
@@ -136,7 +147,7 @@ class CreateClientAppAction : AnAction(), DumbAware {
     companion object {
         fun parseRoutesInput(raw: String): List<ClientAppRouteSpec> {
             val specs = mutableListOf<ClientAppRouteSpec>()
-            for (part in raw.split(",")) {
+            for (part in raw.split(Regex("[\\r\\n,]+"))) {
                 val trimmed = part.trim()
                 if (trimmed.isEmpty()) continue
                 val pieces = trimmed.split(Regex("\\s+"))

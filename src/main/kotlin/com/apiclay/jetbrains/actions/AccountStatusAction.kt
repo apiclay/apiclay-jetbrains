@@ -1,6 +1,7 @@
 package com.apiclay.jetbrains.actions
 
 import com.apiclay.jetbrains.AccountStatusRequest
+import com.apiclay.jetbrains.ApiClayClient
 import com.apiclay.jetbrains.ApiClayCredentialStore
 import com.apiclay.jetbrains.ApiClaySettingsState
 import com.google.gson.GsonBuilder
@@ -8,36 +9,47 @@ import com.google.gson.JsonParser
 import com.intellij.openapi.actionSystem.AnAction
 import com.intellij.openapi.actionSystem.AnActionEvent
 import com.intellij.openapi.application.ApplicationManager
+import com.intellij.openapi.fileEditor.FileEditorManager
 import com.intellij.openapi.ide.CopyPasteManager
 import com.intellij.openapi.project.DumbAware
+import com.intellij.openapi.project.Project
 import com.intellij.openapi.ui.Messages
+import com.intellij.testFramework.LightVirtualFile
 import java.awt.datatransfer.StringSelection
 import javax.swing.SwingUtilities
 
 /**
- * Fetches live ApiClay account status (/v1/account/status) or pricing catalog (/v1/pricing/catalog)
- * using the buyer API key stored in JetBrains PasswordSafe.
+ * Fetches live account status or proxy/browser pricing using the buyer API key
+ * stored in JetBrains PasswordSafe and opens the full JSON in an editor tab.
  */
 class AccountStatusAction : AnAction(), DumbAware {
     override fun actionPerformed(e: AnActionEvent) {
         val project = e.project
-        val apiKey = ApiClayCredentialStore.getInstance().getApiKey()
-        if (apiKey == null) {
-            Messages.showErrorDialog(
-                project,
-                "Configure your ApiClay API key in Settings > Tools > ApiClay (PasswordSafe) first.",
-                "ApiClay"
-            )
-            return
+        ApplicationManager.getApplication().executeOnPooledThread {
+            val apiKey = ApiClayCredentialStore.getInstance().getApiKey()
+            SwingUtilities.invokeLater {
+                if (apiKey == null) {
+                    Messages.showErrorDialog(
+                        project,
+                        "Configure your ApiClay API key in Settings > Tools > ApiClay (PasswordSafe) first.",
+                        "ApiClay"
+                    )
+                    return@invokeLater
+                }
+                promptAndFetch(project, apiKey)
+            }
         }
+    }
+
+    private fun promptAndFetch(project: Project?, apiKey: String) {
 
         val choice = Messages.showChooseDialog(
             project,
-            "Choose which ApiClay /v1/ REST endpoint to query:",
-            "ApiClay Account & Pricing",
+            "Choose what to inspect:",
+            "Account Status & Pricing",
             Messages.getQuestionIcon(),
-            arrayOf("Account Status (/v1/account/status)", "Pricing Catalog (/v1/pricing/catalog)"),
-            "Account Status (/v1/account/status)"
+            arrayOf("Account Status & Balance", "Pricing & Proxy Catalog"),
+            "Account Status & Balance"
         )
         if (choice < 0) return
 
@@ -45,22 +57,29 @@ class AccountStatusAction : AnAction(), DumbAware {
             try {
                 val client = ApiClaySettingsState.getInstance().createClient()
                 val res = if (choice == 0) {
-                    client.getAccountStatus(apiKey, AccountStatusRequest(includeAnalytics = true))
+                    client.getAccountStatus(apiKey, AccountStatusRequest(includeAnalytics = true, days = 7))
                 } else {
                     client.getPricingCatalog(apiKey)
                 }
                 val formatted = try {
-                    GsonBuilder().setPrettyPrinting().create().toJson(JsonParser.parseString(res.body))
+                    val parsed = ApiClayClient.formatUnixTimestampsDeep(JsonParser.parseString(res.body))
+                    GsonBuilder().setPrettyPrinting().create().toJson(parsed)
                 } catch (_: Exception) {
                     res.body
                 }
                 SwingUtilities.invokeLater {
                     CopyPasteManager.getInstance().setContents(StringSelection(formatted))
-                    Messages.showInfoMessage(
-                        project,
-                        formatted.take(2500) + "\n\n(Full JSON copied to clipboard.)",
-                        if (choice == 0) "ApiClay Account Status" else "ApiClay Pricing Catalog"
-                    )
+                    if (project != null) {
+                        val fileName = if (choice == 0) "apiclay-account-status.json" else "apiclay-pricing-catalog.json"
+                        val vf = LightVirtualFile(fileName, formatted)
+                        FileEditorManager.getInstance(project).openFile(vf, true)
+                    } else {
+                        Messages.showInfoMessage(
+                            null,
+                            "Full JSON copied to clipboard.",
+                            if (choice == 0) "Account Status" else "Pricing Catalog"
+                        )
+                    }
                 }
             } catch (ex: Exception) {
                 SwingUtilities.invokeLater {
