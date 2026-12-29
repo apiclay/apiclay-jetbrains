@@ -1,0 +1,28 @@
+# Gradle and build outputs
+.gradle/
+build/
+out/
+*.zip
+local.properties
+
+# IDE files
+.idea/
+*.iml
+*.ipr
+*.iws
+.vscode/*
+
+# Environment and signing keys
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+*.jks
+
+# Logs and OS files
+*.log
+.DS_Store
+Thumbs.db
+*.swp

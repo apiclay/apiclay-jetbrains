@@ -1,0 +1,100 @@
+<idea-plugin>
+    <id>com.apiclay.jetbrains</id>
+    <name>ApiClay</name>
+    <vendor email="hello@apiclay.com" url="https://apiclay.com">ApiClay Team</vendor>
+
+    <description><![CDATA[
+        <p><strong>ApiClay</strong> connects IntelliJ IDEA, PyCharm, WebStorm, GoLand, Rider, and other JetBrains IDEs to
+        1,500+ REST APIs on the <a href="https://apiclay.com">ApiClay</a> API marketplace, a unified execution gateway,
+        HTML-to-Markdown web extraction, browser-safe Client Apps, /v1/ REST endpoints for Monitors, Websets, Account Status,
+        Pricing Catalog, Spec Import, API Creation, and Automations, and a hosted Streamable HTTP MCP server (all 18 MCP tools).</p>
+        <ul>
+            <li><strong>API Explorer, Client Apps &amp; Account/Ops Tool Window:</strong> Search ApiClay APIs via <code>apiclay_search_apis</code>,
+                inspect route contracts and pricing via <code>apiclay_describe_api</code>, manage Client Apps across all 5 Client App MCP tools,
+                and inspect live balance, pricing, monitors, websets, and automations over the ApiClay <code>/v1/</code> REST API.</li>
+            <li><strong>Secure Credential Storage:</strong> Stores your buyer API key exclusively in JetBrains
+                <code>PasswordSafe</code> (OS Keychain / KeePass), never in plaintext XML project or IDE settings.</li>
+            <li><strong>MCP Config Exporter:</strong> Export secret-free Streamable HTTP MCP configurations
+                (<code>https://api.apiclay.com/v1/mcp</code>) using <code>${APICLAY_API_KEY}</code> placeholders (covers all 18 MCP tools).</li>
+            <li><strong>Spec Import &amp; API Listing Creation:</strong> Parse cURL, OpenAPI/Swagger, Postman, HAR, or Chrome Recorder text into
+                route drafts via <code>POST /v1/import</code> or <code>apiclay_import_spec</code>.</li>
+            <li><strong>Client App &amp; Gateway Snippets:</strong> Insert browser-safe <code>@apiclay/web</code>
+                Client App snippets (public <code>app_...</code> ID only) as well as cURL and Kotlin snippets.</li>
+            <li><strong>URL Extraction:</strong> Extract Markdown, structured JSON, or text from any webpage via
+                <code>/v1/api/apiclay/extract</code> with <code>X-ApiClay-Html</code>, <code>X-ApiClay-Html-Selector</code>,
+                <code>X-ApiClay-Render</code>, <code>X-ApiClay-Wait-Until</code>, and <code>X-Proxy-Config</code>.</li>
+        </ul>
+    ]]></description>
+
+    <change-notes><![CDATA[
+        <h3>1.2.0</h3>
+        <ul>
+            <li>Added full ApiClay REST and MCP API support across all 18 hosted MCP tools (Monitors, Websets, URL Extract, Spec Import, API Listing Creation, and <code>X-ApiClay-Async</code>) and all ApiClay <code>/v1/</code> REST endpoints.</li>
+            <li>Added the Account &amp; Ops tool window tab plus Tools menu actions for Account Status / Pricing Catalog and Spec Import (<code>POST /v1/import</code>).</li>
+            <li>Made optional <code>call_code</code> and <code>calls</code> fields null-safe and aligned client validation with server-authoritative validation while preserving URL traversal, CRLF header, and secret-key safety guards.</li>
+        </ul>
+        <h3>1.1.0</h3>
+        <ul>
+            <li>Added full Client Apps lifecycle support across all 8 ApiClay MCP tools (list, create, add routes/origins, update/pause/limits, test call as Client App).</li>
+            <li>Added a dedicated Client Apps tab in the ApiClay tool window and Tools menu actions to create Client Apps and run test calls.</li>
+            <li>Added dark theme icon (<code>pluginIcon_dark.svg</code>) and open-ended IDE compatibility (<code>sinceBuild 242+</code>).</li>
+        </ul>
+        <h3>1.0.0</h3>
+        <ul>
+            <li>Initial release with ApiClay API Explorer tool window, PasswordSafe credential storage, MCP config exporter,
+                Client App snippet insertion action, URL extraction action, and full gateway + MCP JSON-RPC 2.0 client.</li>
+        </ul>
+    ]]></change-notes>
+
+    <depends>com.intellij.modules.platform</depends>
+
+    <extensions defaultExtensionNs="com.intellij">
+        <applicationService serviceImplementation="com.apiclay.jetbrains.ApiClaySettingsState"/>
+        <applicationService serviceImplementation="com.apiclay.jetbrains.ApiClayCredentialStore"/>
+        <applicationConfigurable
+                parentId="tools"
+                instance="com.apiclay.jetbrains.ApiClaySettingsConfigurable"
+                id="com.apiclay.jetbrains.settings"
+                displayName="ApiClay"/>
+        <toolWindow
+                id="ApiClay"
+                anchor="right"
+                factoryClass="com.apiclay.jetbrains.ui.ApiClayToolWindowFactory"
+                icon="/META-INF/pluginIcon.svg"/>
+        <notificationGroup id="ApiClay Notifications" displayType="BALLOON"/>
+    </extensions>
+
+    <actions>
+        <group id="ApiClay.ToolsGroup" text="ApiClay" description="ApiClay API marketplace, Client Apps, and MCP tools" popup="true">
+            <add-to-group group-id="ToolsMenu" anchor="last"/>
+            <action id="ApiClay.ExportMcpConfigAction"
+                    class="com.apiclay.jetbrains.actions.ExportMcpConfigAction"
+                    text="Export ApiClay MCP Config..."
+                    description="Export a secret-free ApiClay Streamable HTTP MCP configuration (https://api.apiclay.com/v1/mcp)"/>
+            <action id="ApiClay.CreateClientAppAction"
+                    class="com.apiclay.jetbrains.actions.CreateClientAppAction"
+                    text="Create ApiClay Client App..."
+                    description="Create a public web, iOS, or Android Client App via apiclay_client_app_create"/>
+            <action id="ApiClay.CallAsClientAppAction"
+                    class="com.apiclay.jetbrains.actions.CallAsClientAppAction"
+                    text="Test Call as Client App..."
+                    description="Run a billed test call as a Client App via apiclay_client_app_call"/>
+            <action id="ApiClay.InsertClientAppSnippetAction"
+                    class="com.apiclay.jetbrains.actions.InsertClientAppSnippetAction"
+                    text="Insert @apiclay/web Client App Snippet..."
+                    description="Insert a browser-safe @apiclay/web Client App snippet using a public App ID (app_...)"/>
+            <action id="ApiClay.ExtractUrlAction"
+                    class="com.apiclay.jetbrains.actions.ExtractUrlAction"
+                    text="Extract URL via ApiClay..."
+                    description="Extract structured JSON, Markdown, or text from a webpage via /v1/api/apiclay/extract"/>
+            <action id="ApiClay.AccountStatusAction"
+                    class="com.apiclay.jetbrains.actions.AccountStatusAction"
+                    text="Account Status &amp; Pricing Catalog..."
+                    description="Inspect ApiClay account balance (/v1/account/status) and proxy/browser pricing (/v1/pricing/catalog)"/>
+            <action id="ApiClay.ImportSpecAction"
+                    class="com.apiclay.jetbrains.actions.ImportSpecAction"
+                    text="Import API Spec to Route Drafts..."
+                    description="Parse cURL, OpenAPI, Postman, HAR, or Chrome Recorder text into route drafts via POST /v1/import"/>
+        </group>
+    </actions>
+</idea-plugin>
