@@ -1,12 +1,12 @@
 # ApiClay for JetBrains IDEs (IntelliJ IDEA, PyCharm, WebStorm)
 
-Search 1,500+ REST APIs, access 18 hosted MCP tools and /v1/ REST endpoints, extract webpages, and insert code snippets in JetBrains IDEs.
+Search REST APIs, access 18 hosted MCP tools and /v1/ REST endpoints, extract webpages, and insert code snippets in JetBrains IDEs.
 
 ## Why Use ApiClay in JetBrains IDEs
 
 Integrating external data APIs or scraping JavaScript-heavy sites usually means bouncing between browser tabs, Postman collections, proxy dashboards, and custom wrapper code. This plugin brings ApiClay's marketplace catalog, execution gateway, URL extraction endpoint, and hosted MCP server (`https://api.apiclay.com/v1/mcp`) directly into your JetBrains workspace.
 
-- **One API key for 1,500+ APIs**: Query any listing through `https://api.apiclay.com/v1/api/<vendor>/<path>` with a single bearer credential.
+- **One API key for every API**: Query any listing through `https://api.apiclay.com/v1/api/<vendor>/<path>` with a single bearer credential.
 - **Automatic refunds on failed calls**: Free trial requests apply first, followed by active plans and credits, with failed calls refunded automatically.
 - **Live browser rendering and HTML-to-Markdown extraction**: Convert public URLs into Markdown, structured JSON, semantic trees, text, links, or intercepted XHR JSON via `/v1/api/apiclay/extract`.
 - **Browser-safe Client Apps**: Insert `@apiclay/web` frontend snippets backed by a public App ID (`app_...`) with no backend proxy server required.
@@ -135,23 +135,29 @@ Yes. `ApiClayClient.extractBatch` sends a `POST /v1/api/apiclay/extract` request
 
 ## Local Development and Testing
 
-Requires JDK 21 and Gradle 8.10+ (or open the directory directly in IntelliJ IDEA).
+Requires JDK 21. The Gradle wrapper uses Gradle 8.10.2, which matches Kotlin 2.1.0 and IntelliJ Platform Gradle Plugin 2.2.1. Kotlin 2.1.0 officially supports Gradle only up to 8.10, so use `./gradlew`, not a system `gradle`.
+
+If `gradlew` is missing, create the wrapper files once. This needs any installed Gradle and runs in a temporary folder, so that Gradle never has to load this project:
+
+```bash
+d=$(mktemp -d) && touch "$d/settings.gradle" && gradle -p "$d" wrapper --gradle-version 8.10.2 && cp -R "$d/gradlew" "$d/gradlew.bat" "$d/gradle" .
+```
 
 ```bash
 # Run JUnit 5 unit tests (uses stubbed HttpTransport, no network required)
-gradle test
+./gradlew test
 
 # Build the plugin ZIP archive (build/distributions/apiclay-jetbrains-1.2.0.zip)
-gradle buildPlugin
+./gradlew buildPlugin
 
 # Run the IntelliJ Plugin Verifier against recommended IDE builds
-gradle verifyPlugin
+./gradlew verifyPlugin
 
 # Launch a sandboxed IDE instance with the plugin installed
-gradle runIde
+./gradlew runIde
 ```
 
-Signing and publishing environment variables supported by `build.gradle.kts`: `JETBRAINS_CERTIFICATE_CHAIN`, `JETBRAINS_PRIVATE_KEY`, `JETBRAINS_PRIVATE_KEY_PASSWORD`, and `JETBRAINS_PUBLISH_TOKEN` (`gradle buildPlugin signPlugin publishPlugin`).
+Signing and publishing environment variables supported by `build.gradle.kts`: `JETBRAINS_CERTIFICATE_CHAIN`, `JETBRAINS_PRIVATE_KEY`, `JETBRAINS_PRIVATE_KEY_PASSWORD`, and `JETBRAINS_PUBLISH_TOKEN` (`./gradlew buildPlugin signPlugin publishPlugin`).
 
 ## Resources and License
 

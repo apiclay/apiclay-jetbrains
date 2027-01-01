@@ -48,14 +48,14 @@ class ExtractUrlAction : AnAction(), DumbAware {
         val settings = ApiClaySettingsState.getInstance().state
         val targetUrl = Messages.showInputDialog(
             project,
-            "Enter the public http:// or https:// webpage URL to extract.\nRequests time out after 30s; use Websets for slow pages or large batches:",
+            "Enter the public http:// or https:// webpage URL to extract.\nRequests time out after 2 minutes; use Websets for slow pages or large batches:",
             "Extract Webpage URL",
             Messages.getQuestionIcon(),
             "https://example.com",
             null
         ) ?: return
 
-        val extractFormats = ApiClayConstants.HTML_OUTPUT_FORMATS + listOf("screenshot", "screenshot_full", "pdf")
+        val extractFormats = ApiClayConstants.HTML_OUTPUT_FORMATS
         val formatIdx = Messages.showChooseDialog(
             project,
             "Output format (Header X-ApiClay-Html):",

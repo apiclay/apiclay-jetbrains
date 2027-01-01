@@ -92,7 +92,7 @@ class JavaHttpTransport(
 
 class ApiClayClient(
     baseUrl: String = ApiClayConstants.DEFAULT_BASE_URL,
-    private val timeoutMs: Long = 30_000L,
+    private val timeoutMs: Long = 120_000L,
     private val allowInsecureLocalhost: Boolean = false,
     private val transport: HttpTransport = JavaHttpTransport()
 ) {
@@ -481,6 +481,44 @@ class ApiClayClient(
                 throw ApiClayException("INVALID_HEADER", "Header \"$name\" contains illegal control characters")
             }
             return value
+        }
+
+        fun parseHeadersInput(raw: String): Map<String, String> {
+            if (raw.isBlank()) return emptyMap()
+            val parsed = try {
+                JsonParser.parseString(raw)
+            } catch (ex: Exception) {
+                throw ApiClayException("INVALID_JSON", "Headers must be valid JSON.", cause = ex)
+            }
+            if (!parsed.isJsonObject) {
+                throw ApiClayException("INVALID_JSON", "Headers must be a JSON object (for example {\"Accept-Language\": \"en\"}).")
+            }
+            val headers = linkedMapOf<String, String>()
+            for ((name, value) in parsed.asJsonObject.entrySet()) {
+                if (name.lowercase() in FORBIDDEN_CALLER_HEADERS) {
+                    throw ApiClayException("INVALID_HEADER", "Header \"$name\" cannot be set here.")
+                }
+                if (!value.isJsonPrimitive) {
+                    throw ApiClayException("INVALID_HEADER", "Header \"$name\" must be text.")
+                }
+                headers[name] = validateHeaderValue(name, value.asString)
+            }
+            return headers
+        }
+
+        /** Drops the fields the form offered that are still empty; null when nothing is left to send. */
+        fun dropUnfilledFields(body: JsonElement, offeredFields: Collection<String>): JsonElement? {
+            if (!body.isJsonObject) return body
+            val filled = body.asJsonObject.deepCopy()
+            var dropped = false
+            for (name in offeredFields) {
+                val value = filled.get(name) ?: continue
+                if (value.isJsonPrimitive && value.asJsonPrimitive.isString && value.asString.isEmpty()) {
+                    filled.remove(name)
+                    dropped = true
+                }
+            }
+            return if (dropped && filled.size() == 0) null else filled
         }
 
         fun validateClientAppId(raw: String): String {
@@ -1841,8 +1879,9 @@ class ApiClayClient(
             } catch (_: Exception) {
                 // Keep raw status/body fallback
             }
-            val ownCode = if (rawCode != null && rawCode == rawError) rawCode else null
-            val isCalledApi = requestPath.startsWith("/v1/api/") && !requestPath.startsWith("/v1/api/apiclay/")
+            val ownCode = if (rawCode != null && rawCode.isNotEmpty() && rawCode == rawError) rawCode else null
+            val isCalledApi = requestPath.startsWith("/v1/api/") && !requestPath.startsWith("/v1/api/apiclay/runs/")
+            val isApiClayRefusal = ownCode != null && ownCode != "SOURCE_UNAVAILABLE"
 
             if (ownCode == "AUTH_FAILED" || (!isCalledApi && res.status == 401)) {
                 throw ApiClayException(
@@ -1851,17 +1890,32 @@ class ApiClayClient(
                     res.status
                 )
             }
-            if (ownCode == "INSUFFICIENT_BALANCE" || (!isCalledApi && res.status == 402)) {
+            if (res.status == 402 && (ownCode == "INSUFFICIENT_BALANCE" || !isCalledApi)) {
                 throw ApiClayException(
                     "INSUFFICIENT_BALANCE",
                     "Your ApiClay account does not have enough credits (HTTP 402): $msg",
                     res.status
                 )
             }
-            if (isCalledApi && ownCode == null && (res.status == 401 || res.status == 402)) {
+            if (res.status == 429 && (!isCalledApi || ownCode == "RATE_LIMIT_REACHED" || ownCode == "POLICY_LIMIT_EXCEEDED")) {
+                val rateCode = ownCode ?: "RATE_LIMIT_REACHED"
+                throw ApiClayException(
+                    rateCode,
+                    "ApiClay rate or policy limit reached (HTTP 429, $rateCode): $msg",
+                    res.status
+                )
+            }
+            if (res.status == 403 && ownCode != null && ownCode != "SOURCE_UNAVAILABLE") {
+                throw ApiClayException(
+                    ownCode,
+                    "ApiClay refused request (HTTP 403, $ownCode): $msg",
+                    res.status
+                )
+            }
+            if (isCalledApi && !isApiClayRefusal && (res.status == 401 || res.status == 402 || res.status == 403 || res.status == 429)) {
                 throw ApiClayException(
                     "UPSTREAM_HTTP_${res.status}",
-                    "The API you called answered with HTTP ${res.status} (not from your ApiClay account): $msg",
+                    "The API or webpage you called answered with HTTP ${res.status} (not from your ApiClay account): $msg",
                     res.status,
                     isUpstreamError = true
                 )

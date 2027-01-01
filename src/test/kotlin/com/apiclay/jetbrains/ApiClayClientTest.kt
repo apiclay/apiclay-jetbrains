@@ -1030,4 +1030,92 @@ class ApiClayClientTest {
         client.cancelAsyncRun("apiclay_rt2", "run_8", onlyApproving = true)
         assertEquals("only_approving=true", java.net.URI(seen.last().url).query)
     }
+
+    @Test
+    fun `live gateway error contract treats extract SOURCE_UNAVAILABLE as upstream and gates POLICY_LIMIT_EXCEEDED rate limit on 429`() {
+        var nextStatus = 200
+        var nextBody = """{"ok":true}"""
+        val client = ApiClayClient(
+            transport = HttpTransport {
+                HttpResponseData(nextStatus, mapOf("Content-Type" to "application/json"), nextBody)
+            }
+        )
+
+        // Target webpage 401/402/403/429 SOURCE_UNAVAILABLE on single & batch /extract stay upstream errors
+        for (status in listOf(401, 402, 403, 429)) {
+            nextStatus = status
+            nextBody = """{"error":"SOURCE_UNAVAILABLE","code":"SOURCE_UNAVAILABLE","message":"Upstream answered HTTP $status"}"""
+            val singleErr = assertThrows(ApiClayException::class.java) {
+                client.extractUrl(ExtractUrlRequest(url = "https://paywalled.example/page"), "apiclay_contract")
+            }
+            assertEquals("UPSTREAM_HTTP_$status", singleErr.code)
+            assertEquals(status, singleErr.status)
+            assertTrue(singleErr.isUpstreamError)
+
+            val batchErr = assertThrows(ApiClayException::class.java) {
+                client.extractBatch(BatchExtractRequest(urls = listOf("https://paywalled.example/page")), "apiclay_contract")
+            }
+            assertEquals("UPSTREAM_HTTP_$status", batchErr.code)
+            assertEquals(status, batchErr.status)
+            assertTrue(batchErr.isUpstreamError)
+        }
+
+        // Genuine ApiClay refusals on /extract stay ApiClay errors
+        nextStatus = 403
+        nextBody = """{"error":"AUTH_FAILED","code":"AUTH_FAILED","message":"Authentication failed"}"""
+        val authErr = assertThrows(ApiClayException::class.java) {
+            client.extractUrl(ExtractUrlRequest(url = "https://example.com"), "apiclay_contract")
+        }
+        assertEquals("AUTH_FAILED", authErr.code)
+        assertFalse(authErr.isUpstreamError)
+
+        nextStatus = 403
+        nextBody = """{"error":"DOMAIN_NOT_ALLOWED","code":"DOMAIN_NOT_ALLOWED","message":"Domain blocked"}"""
+        val domainErr = assertThrows(ApiClayException::class.java) {
+            client.extractUrl(ExtractUrlRequest(url = "https://example.com"), "apiclay_contract")
+        }
+        assertEquals("DOMAIN_NOT_ALLOWED", domainErr.code)
+        assertFalse(domainErr.isUpstreamError)
+
+        nextStatus = 429
+        nextBody = """{"error":"POLICY_LIMIT_EXCEEDED","code":"POLICY_LIMIT_EXCEEDED","message":"Too many extraction requests"}"""
+        val rateErr = assertThrows(ApiClayException::class.java) {
+            client.extractUrl(ExtractUrlRequest(url = "https://example.com"), "apiclay_contract")
+        }
+        assertEquals("POLICY_LIMIT_EXCEEDED", rateErr.code)
+        assertEquals(429, rateErr.status)
+        assertFalse(rateErr.isUpstreamError)
+
+        // Non-429 POLICY_LIMIT_EXCEEDED (405 / 413) must NOT be classified as a 429 rate limit
+        for ((status, msg) in listOf(
+            405 to "Only GET is supported for this data source",
+            413 to "Request payload exceeds 2 MB limit"
+        )) {
+            nextStatus = status
+            nextBody = """{"error":"POLICY_LIMIT_EXCEEDED","code":"POLICY_LIMIT_EXCEEDED","message":"$msg"}"""
+            val policyErr = assertThrows(ApiClayException::class.java) {
+                client.callRoute(CallRouteRequest("acme", "items", method = "POST", bodyJson = """{"x":1}"""), "apiclay_contract")
+            }
+            assertEquals("POLICY_LIMIT_EXCEEDED", policyErr.code)
+            assertEquals(status, policyErr.status)
+            assertFalse(policyErr.isUpstreamError)
+            assertEquals(msg, policyErr.message)
+        }
+    }
+
+    @Test
+    fun `route form sends only filled fields and accepts caller headers`() {
+        val offered = listOf("q", "note")
+        val partly = ApiClayClient.dropUnfilledFields(JsonParser.parseString("""{"q":"tea","note":"","extra":""}"""), offered)
+        assertEquals("""{"q":"tea","extra":""}""", partly.toString())
+        assertEquals(null, ApiClayClient.dropUnfilledFields(JsonParser.parseString("""{"q":"","note":""}"""), offered))
+        assertEquals("{}", ApiClayClient.dropUnfilledFields(JsonParser.parseString("{}"), offered).toString())
+
+        assertEquals(emptyMap<String, String>(), ApiClayClient.parseHeadersInput(" "))
+        assertEquals(mapOf("X-Page" to "2"), ApiClayClient.parseHeadersInput("""{"X-Page":2}"""))
+        assertThrows(ApiClayException::class.java) { ApiClayClient.parseHeadersInput("""{"Cookie":"a=1"}""") }
+        assertThrows(ApiClayException::class.java) { ApiClayClient.parseHeadersInput("""{"X-List":[1]}""") }
+        assertThrows(ApiClayException::class.java) { ApiClayClient.parseHeadersInput("[]") }
+        assertEquals(120_000L, HttpRequestSpec("GET", "https://api.apiclay.com", emptyMap()).timeoutMs)
+    }
 }

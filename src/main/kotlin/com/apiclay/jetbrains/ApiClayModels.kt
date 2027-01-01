@@ -271,7 +271,7 @@ data class HttpRequestSpec(
     val url: String,
     val headers: Map<String, String>,
     val body: String? = null,
-    val timeoutMs: Long = 30_000L
+    val timeoutMs: Long = 120_000L
 )
 
 data class HttpResponseData(

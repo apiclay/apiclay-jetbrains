@@ -3,6 +3,7 @@ package com.apiclay.jetbrains.ui
 import com.apiclay.jetbrains.ApiClayClient
 import com.apiclay.jetbrains.ApiClayConstants
 import com.apiclay.jetbrains.ApiClayCredentialStore
+import com.apiclay.jetbrains.ApiClayException
 import com.apiclay.jetbrains.ApiClaySettingsConfigurable
 import com.apiclay.jetbrains.ApiClaySettingsState
 import com.apiclay.jetbrains.CallRouteRequest
@@ -31,6 +32,7 @@ import com.intellij.openapi.ide.CopyPasteManager
 import com.intellij.openapi.options.ShowSettingsUtil
 import com.intellij.openapi.project.DumbAware
 import com.intellij.openapi.project.Project
+import com.intellij.openapi.ui.DialogBuilder
 import com.intellij.openapi.ui.Messages
 import com.intellij.openapi.wm.ToolWindow
 import com.intellij.openapi.wm.ToolWindowFactory
@@ -41,6 +43,7 @@ import com.intellij.ui.components.JBScrollPane
 import com.intellij.ui.components.JBTextArea
 import com.intellij.ui.components.JBTextField
 import com.intellij.ui.content.ContentFactory
+import com.intellij.util.ui.FormBuilder
 import java.awt.BorderLayout
 import java.awt.Component
 import java.awt.FlowLayout
@@ -377,16 +380,52 @@ private class ApiClayExplorerPanel(private val project: Project) : JPanel(Border
         } else {
             "Optional request body as JSON (leave blank for none):"
         }
-        val paramsRaw = Messages.showInputDialog(
-            project,
-            paramsPrompt,
-            "Call $method ${desc.vendor}/${route.path.trimStart('/')}",
-            Messages.getQuestionIcon(),
-            defaultParamJson,
-            null
-        ) ?: return
+        val paramsField = JBTextField(defaultParamJson, 50)
+        val queryField = JBTextField(50).apply { emptyText.text = "{\"page\": \"1\"}" }
+        val headersField = JBTextField(50).apply { emptyText.text = "{\"Accept-Language\": \"en\"}" }
+        val form = FormBuilder.createFormBuilder().addLabeledComponent(paramsPrompt, paramsField, true)
+        if (!isGetOrHead) {
+            form.addLabeledComponent("Optional query parameters as a JSON object (leave blank for none):", queryField, true)
+        }
+        form.addLabeledComponent("Optional headers as a JSON object (your API key is added for you):", headersField, true)
+        val dialog = DialogBuilder(project)
+        dialog.setTitle("Call $method ${desc.vendor}/${route.path.trimStart('/')}")
+        dialog.setCenterPanel(form.panel)
+        dialog.setPreferredFocusComponent(paramsField)
+        dialog.addOkAction()
+        dialog.addCancelAction()
+        if (!dialog.showAndGet()) return
+        val paramsRaw = paramsField.text
+        val queryRaw = queryField.text
+
+        val headers = try {
+            ApiClayClient.parseHeadersInput(headersField.text)
+        } catch (ex: ApiClayException) {
+            Messages.showErrorDialog(project, ex.message ?: "Invalid headers", "ApiClay")
+            return
+        }
 
         val queryMap = linkedMapOf<String, String>()
+        if (!isGetOrHead && queryRaw.isNotBlank()) {
+            val parsedQuery = try {
+                JsonParser.parseString(queryRaw)
+            } catch (_: Exception) {
+                null
+            }
+            if (parsedQuery == null || !parsedQuery.isJsonObject) {
+                Messages.showErrorDialog(
+                    project,
+                    "Query parameters must be a JSON object (for example {\"page\": \"1\"}).",
+                    "ApiClay"
+                )
+                return
+            }
+            parsedQuery.asJsonObject.entrySet().forEach { (k, v) ->
+                if (!v.isJsonNull) {
+                    queryMap[k] = if (v.isJsonPrimitive) v.asString else v.toString()
+                }
+            }
+        }
         var bodyJson: String? = null
         if (paramsRaw.isNotBlank()) {
             try {
@@ -406,7 +445,8 @@ private class ApiClayExplorerPanel(private val project: Project) : JPanel(Border
                         }
                     }
                 } else {
-                    bodyJson = parsed.toString()
+                    val offeredFields = route.body?.fields.orEmpty().map { it.name }
+                    bodyJson = ApiClayClient.dropUnfilledFields(parsed, offeredFields)?.toString()
                 }
             } catch (_: Exception) {
                 val fieldLabel = if (isGetOrHead) "Query parameters" else "Request body"
@@ -441,6 +481,7 @@ private class ApiClayExplorerPanel(private val project: Project) : JPanel(Border
                         path = route.path,
                         method = method,
                         query = queryMap,
+                        headers = headers,
                         bodyJson = bodyJson
                     ),
                     apiKey
@@ -1084,7 +1125,7 @@ private class ApiClayAccountOpsPanel(private val project: Project) : JPanel(Bord
         val webhookUrl = Messages.showInputDialog(project, "Webhook URL (https://):", "Create Monitor (4/5)", Messages.getQuestionIcon(), "https://hooks.example.com/apiclay", null)?.trim() ?: return
         val secretRaw = Messages.showPasswordDialog(
             project,
-            "Optional webhook signing secret (leave blank to auto-generate a secure 64-char hex secret):",
+            "Optional webhook signing secret (leave blank to create a random one; you can copy it once, right after creation):",
             "Create Monitor (5/5)",
             Messages.getQuestionIcon()
         ) ?: return
@@ -1118,6 +1159,19 @@ private class ApiClayAccountOpsPanel(private val project: Project) : JPanel(Bord
                     statusLabel.text = "Created monitor \"$name\"."
                     outputArea.text = formatted
                     outputArea.caretPosition = 0
+                    if (secretRaw.isBlank()) {
+                        val copy = Messages.showYesNoDialog(
+                            project,
+                            "Copy the webhook secret now. Your receiver needs it to check signatures. It will not be shown again.",
+                            "Monitor Created",
+                            "Copy Webhook Secret",
+                            "Close",
+                            Messages.getInformationIcon()
+                        )
+                        if (copy == Messages.YES) {
+                            CopyPasteManager.getInstance().setContents(StringSelection(secret))
+                        }
+                    }
                 }
             } catch (ex: Exception) {
                 SwingUtilities.invokeLater {

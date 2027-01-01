@@ -5,7 +5,7 @@
 
     <description><![CDATA[
         <p><strong>ApiClay</strong> connects IntelliJ IDEA, PyCharm, WebStorm, GoLand, Rider, and other JetBrains IDEs to
-        1,500+ REST APIs on the <a href="https://apiclay.com">ApiClay</a> API marketplace, a unified execution gateway,
+        REST APIs on the <a href="https://apiclay.com">ApiClay</a> API marketplace, a unified execution gateway,
         HTML-to-Markdown web extraction, browser-safe Client Apps, /v1/ REST endpoints for Monitors, Websets, Account Status,
         Pricing Catalog, Spec Import, API Creation, and Automations, and a hosted Streamable HTTP MCP server (all 18 MCP tools).</p>
         <ul>

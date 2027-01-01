@@ -109,6 +109,7 @@ class SnippetGeneratorTest {
         val server = projectCfg.getAsJsonObject("mcpServers").getAsJsonObject("apiclay")
         assertEquals("https://api.apiclay.com/v1/mcp", server.get("url").asString)
         assertEquals("APICLAY_API_KEY", server.get("bearer_token_env_var").asString)
+        assertEquals("http", server.get("type").asString)
 
         val jbCfg = JsonParser.parseString(
             SnippetGenerator.generateMcpConfigJson(SnippetGenerator.McpExportTarget.JETBRAINS_AI)

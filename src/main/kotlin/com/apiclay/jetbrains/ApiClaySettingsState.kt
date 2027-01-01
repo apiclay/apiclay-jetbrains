@@ -22,7 +22,7 @@ class ApiClaySettingsState : PersistentStateComponent<ApiClaySettingsState.State
         var defaultHtmlFormat: String = "markdown",
         var defaultProxyConfig: String = ApiClayConstants.DEFAULT_PROXY_CONFIG,
         var defaultClientAppId: String = "",
-        var timeoutMs: Long = 30_000L
+        var timeoutMs: Long = 120_000L
     )
 
     private var internalState = State()

@@ -215,6 +215,7 @@ object SnippetGenerator {
             addProperty("url", mcpUrl)
             when (target) {
                 McpExportTarget.PROJECT_MCP_JSON -> {
+                    addProperty("type", "http")
                     addProperty("bearer_token_env_var", "APICLAY_API_KEY")
                     add("tools", JsonObject().apply {
                         add("apiclay_call_api", JsonObject().apply {
